@@ -1692,6 +1692,33 @@ STUB
   [ "$perms" = "755" ] || fail "expected mode 755 after update, got $perms"
 }
 
+test_totp_secret_prefers_keychain_with_file_fallback() {
+  local box got
+  box="$(new_sandbox totp-keychain)"
+  source_cli "$box"
+  ensure_config_dir
+  printf 'base32:FILEFALLBACK\n' >"$SECRET_FILE"
+  VPN_USER="alice"
+
+  # Stub security returning a Keychain TOTP secret: Keychain must win over file.
+  cat >"$box/bin/security" <<'STUB'
+#!/usr/bin/env bash
+if [ "${STUB_KEYCHAIN_PRESENT:-1}" = "1" ]; then
+  printf 'base32:KEYCHAINSECRET\n'
+  exit 0
+fi
+exit 44
+STUB
+  chmod +x "$box/bin/security"
+  export PATH="$box/bin:$PATH"
+
+  got="$(STUB_KEYCHAIN_PRESENT=1 read_token_secret)"
+  [ "$got" = "base32:KEYCHAINSECRET" ] || fail "expected Keychain TOTP secret, got '$got'"
+
+  got="$(STUB_KEYCHAIN_PRESENT=0 read_token_secret)"
+  [ "$got" = "base32:FILEFALLBACK" ] || fail "expected file fallback TOTP secret, got '$got'"
+}
+
 tests=(
   test_static_wrapper
   test_static_generated_helper
@@ -1740,6 +1767,7 @@ tests=(
   test_stage_sudo_contract
   test_save_vpn_user_replaces_existing
   test_update_sets_mode_755
+  test_totp_secret_prefers_keychain_with_file_fallback
 )
 
 # Usage: tests/run-tests.sh [substring ...]

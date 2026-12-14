@@ -12,6 +12,7 @@ public enum VPNPaths {
     public static var passwordFile: String { configDir + "/vpn-password" }
 
     public static var keychainService: String { "auckland-vpn" }
+    public static var keychainTOTPService: String { "auckland-vpn-totp" }
 
     public static var stateDir: String {
         if let xdg = ProcessInfo.processInfo.environment["XDG_STATE_HOME"],

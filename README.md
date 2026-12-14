@@ -193,7 +193,9 @@ inspect it, but pinning is not used.
 - Works with any Homebrew layout — Apple Silicon (`/opt/homebrew`), Intel
   (`/usr/local`), or a custom prefix; the script resolves the right paths at
   startup.
-- The TOTP secret lives at `~/.config/auckland-vpn/totp-secret` (mode 600).
+- The TOTP secret lives in your macOS Keychain (service name
+  `auckland-vpn-totp`), or, if Keychain couldn't be used, in
+  `~/.config/auckland-vpn/totp-secret` (mode 600).
 - The VPN password lives in your macOS Keychain (service name `auckland-vpn`),
   or, if Keychain couldn't be used, in `~/.config/auckland-vpn/vpn-password`
   (mode 600).
@@ -206,8 +208,8 @@ inspect it, but pinning is not used.
   banner and `status`/`log` read only the latest attempt, so history is
   easy to compare even though the file keeps growing.
 - **The helper reads nothing from your home directory.** At start, this
-  script looks up your password in the Keychain, reads the TOTP secret
-  from `~/.config/auckland-vpn/totp-secret` itself, and hands both to the
+  script looks up your password and TOTP secret in the Keychain (falling back
+  to the mode-600 files if needed) and hands both to the
   privileged helper over its standard input — root-side code never opens
   a user-owned path. The pidfile stays at
   `/private/etc/auckland-vpn/vpn.pid`, owned by root, mode 644. It is
@@ -363,6 +365,7 @@ sudo rm /etc/sudoers.d/auckland-vpn                          # remove sudo rule
 sudo rm -rf /private/etc/auckland-vpn                        # remove helper + pidfile + staged vpnc-script
 sudo rm -rf /private/var/log/auckland-vpn                    # remove the log directory
 security delete-generic-password -s auckland-vpn             # remove stored password
+security delete-generic-password -s auckland-vpn-totp        # remove stored TOTP secret
 rm -rf ~/.config/auckland-vpn ~/.local/state/auckland-vpn    # remove config + state
 rm /opt/homebrew/bin/auckland-vpn                            # remove the script itself
 ```

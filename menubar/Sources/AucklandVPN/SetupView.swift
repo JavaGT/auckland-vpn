@@ -64,7 +64,7 @@ struct SetupView: View {
                 }
                 Spacer()
             }
-            Text("The password goes to your macOS Keychain; the TOTP secret to a private file (mode 600).")
+            Text("Both your password and TOTP secret are stored in your macOS Keychain.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -80,7 +80,9 @@ struct SetupView: View {
                 try controller.saveUsername(username)
             }
             if !secret.trimmingCharacters(in: .whitespaces).isEmpty {
-                try controller.saveSecret(secret)
+                let user = controller.currentUsername()
+                guard !user.isEmpty else { throw SetupError.emptyUsername }
+                try controller.saveSecret(username: user, raw: secret)
                 secret = ""
             }
             if !password.isEmpty {

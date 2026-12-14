@@ -36,6 +36,7 @@ CONFIG_FILE="$CONFIG_DIR/config"
 SECRET_FILE="$CONFIG_DIR/totp-secret"
 PASSWORD_FILE="$CONFIG_DIR/vpn-password"
 KEYCHAIN_SVC="auckland-vpn"
+KEYCHAIN_TOTP_SVC="auckland-vpn-totp"
 
 # Homebrew installs into a different prefix per architecture/setup. Resolve
 # ONCE here — before generate_helper bakes the values into the privileged
@@ -1144,8 +1145,21 @@ cmd_log() {
   esac
 }
 
+# Store a secret in macOS Keychain via 'security -i' over stdin so the secret
+# never appears in process argv / 'ps' output.
+save_keychain_secret() { # save_keychain_secret <service> <account> <value> <errfile>
+  local svc="$1" acct="$2" val="$3" errfile="$4" escaped
+  escaped="$val"
+  escaped="${escaped//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf 'add-generic-password -a "%s" -s "%s" -w "%s" -U\n' \
+    "$acct" "$svc" "$escaped" \
+    | security -i >/dev/null 2>"$errfile"
+}
+
 # Store the TOTP secret (base32 string, or a full otpauth:// URI from a QR
-# decoder) in a mode-600 file openconnect reads with --token-secret=@FILE.
+# decoder) in macOS Keychain (with a mode-600 protected-file fallback when
+# Keychain is unavailable, e.g. headless SSH).
 cmd_secret() {
   ensure_config_dir
   echo "Paste your TOTP secret."
@@ -1160,9 +1174,29 @@ cmd_secret() {
   else
     SECRET="base32:${RAW#base32:}"
   fi
-  # Atomic rename into place (no partial file, no symlink following).
-  write_secret_file "$SECRET_FILE" "$SECRET"
-  echo "Saved TOTP secret to $SECRET_FILE (mode 600)."
+  ensure_state_dir
+  local keyerr="$STATE_DIR/keychain-error.txt"
+  if [ -n "$VPN_USER" ] && save_keychain_secret "$KEYCHAIN_TOTP_SVC" "$VPN_USER" "$SECRET" "$keyerr"; then
+    rm -f "$keyerr"
+    # Keychain now holds the CURRENT TOTP secret; delete any leftover fallback
+    # file so an old secret cannot linger on disk.
+    rm -f "$SECRET_FILE"
+    echo "Saved TOTP secret to macOS Keychain."
+  else
+    if [ -n "$VPN_USER" ]; then
+      echo "Keychain unavailable ($(head -n 1 "$keyerr" 2>/dev/null || true))."
+      echo "Falling back to a protected file instead."
+    fi
+    rm -f "$keyerr"
+    # Atomic rename into place (no partial file, no symlink following).
+    write_secret_file "$SECRET_FILE" "$SECRET"
+    echo "Saved TOTP secret to $SECRET_FILE (mode 600)."
+    if [ -n "$VPN_USER" ] \
+        && security find-generic-password -a "$VPN_USER" -s "$KEYCHAIN_TOTP_SVC" >/dev/null 2>&1; then
+      echo "WARNING: an older Keychain TOTP entry still exists and will be PREFERRED over this file."
+      echo "Remove it with: security delete-generic-password -a '$VPN_USER' -s '$KEYCHAIN_TOTP_SVC'"
+    fi
+  fi
 }
 
 # Write VPN_USER=<value> to the config file atomically (replacing any existing
@@ -1215,15 +1249,7 @@ cmd_setup() {
   # files in /tmp (world-writable, wiped on reboot).
   ensure_state_dir
   local keyerr="$STATE_DIR/keychain-error.txt"
-  # Pass the password over stdin via 'security -i' so it never appears in
-  # process argv / 'ps' output. Escape backslashes and double quotes for
-  # security's interactive command parser.
-  local escaped_pass="$PASS"
-  escaped_pass="${escaped_pass//\\/\\\\}"
-  escaped_pass="${escaped_pass//\"/\\\"}"
-  if printf 'add-generic-password -a "%s" -s "%s" -w "%s" -U\n' \
-      "$VPN_USER" "$KEYCHAIN_SVC" "$escaped_pass" \
-      | security -i >/dev/null 2>"$keyerr"; then
+  if save_keychain_secret "$KEYCHAIN_SVC" "$VPN_USER" "$PASS" "$keyerr"; then
     rm -f "$keyerr"
     # Keychain now holds the CURRENT password; a leftover file from an earlier
     # fallback would be ignored anyway (Keychain wins) — delete it so it can't
@@ -1261,10 +1287,17 @@ stored_vpn_password() {
   security find-generic-password -a "$VPN_USER" -s "$KEYCHAIN_SVC" -w 2>/dev/null || true
 }
 
-# TOTP secret exactly as the helper expects it on stdin: first line of the
-# secret file with ALL whitespace stripped.
+# TOTP secret exactly as the helper expects it on stdin: Keychain first, else
+# the first line of the protected-file fallback, with ALL whitespace stripped.
 read_token_secret() {
-  head -n 1 "$SECRET_FILE" 2>/dev/null | tr -d '[:space:]'
+  local raw=""
+  if [ -n "$VPN_USER" ]; then
+    raw="$(security find-generic-password -a "$VPN_USER" -s "$KEYCHAIN_TOTP_SVC" -w 2>/dev/null || true)"
+  fi
+  if [ -z "$raw" ] && [ -s "$SECRET_FILE" ]; then
+    raw="$(head -n 1 "$SECRET_FILE" 2>/dev/null || true)"
+  fi
+  printf '%s' "$raw" | head -n 1 | tr -d '[:space:]'
 }
 
 # Pipe credentials to ONE passwordless 'helper start'. On failure returns
@@ -1282,7 +1315,10 @@ cmd_start() {
   # as a sudo problem).
   require_vpn_user
   require_prereqs
-  [ -s "$SECRET_FILE" ] || die "TOTP secret missing. Run: auckland-vpn setup"
+  # TOTP secret: Keychain first, then the protected-file fallback.
+  local token
+  token="$(read_token_secret)"
+  [ -n "$token" ] || die "TOTP secret not found (Keychain or $SECRET_FILE). Run: auckland-vpn setup"
   # Password: Keychain first, then the protected-file fallback.
   PASS="$(stored_vpn_password)"
   if [ -z "$PASS" ] && [ -s "$PASSWORD_FILE" ]; then
@@ -1307,12 +1343,9 @@ cmd_start() {
   : >"$MONITOR_ENABLED_FILE"
 
   # The helper receives TWO newline-terminated stdin records: password then
-  # TOTP secret. Reading the secret HERE (not in the helper) means root never
-  # opens any user-owned path. Newline framing is safe because 'setup' strips
-  # all whitespace from the stored secret.
-  local token
-  token="$(read_token_secret)"
-  [ -n "$token" ] || die "TOTP secret at $SECRET_FILE is empty — re-run: auckland-vpn setup"
+  # TOTP secret (both read above, so root never opens any user-owned path).
+  # Newline framing is safe because 'setup' strips all whitespace from the
+  # stored TOTP secret.
 
   echo "Connecting to $VPN_SERVER as $VPN_USER ..."
   # Attempt the REAL command non-interactively first — 'sudo -n true' would
@@ -2159,10 +2192,13 @@ cmd_doctor() {
     fixes=$((fixes + 1))
   fi
 
-  if [ -s "$SECRET_FILE" ]; then
-    echo "OK   TOTP secret present at $SECRET_FILE"
+  if [ -n "$VPN_USER" ] \
+      && security find-generic-password -a "$VPN_USER" -s "$KEYCHAIN_TOTP_SVC" >/dev/null 2>&1; then
+    echo "OK   TOTP secret in macOS Keychain (service $KEYCHAIN_TOTP_SVC)"
+  elif [ -s "$SECRET_FILE" ]; then
+    echo "OK   TOTP secret file present at $SECRET_FILE"
   else
-    echo "FIX  TOTP secret missing or empty — run: auckland-vpn setup"
+    echo "FIX  TOTP secret not found (Keychain or $SECRET_FILE) — run: auckland-vpn setup"
     fixes=$((fixes + 1))
   fi
 

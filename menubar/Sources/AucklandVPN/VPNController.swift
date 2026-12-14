@@ -316,42 +316,27 @@ final class VPNController: ObservableObject {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: VPNPaths.configFile)
     }
 
-    func saveSecret(_ raw: String) throws {
-        let stripped = raw.filter { !$0.isWhitespace }
-        guard !stripped.isEmpty else { throw SetupError.emptySecret }
-        let secret: String
-        if stripped.hasPrefix("otpauth://") {
-            secret = stripped
-        } else {
-            secret = "base32:" + stripped.replacingOccurrences(of: "^base32:", with: "", options: .regularExpression)
-        }
-        try ensureConfigDir()
-        try (secret + "\n").write(toFile: VPNPaths.secretFile, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: VPNPaths.secretFile)
-    }
-
-    func savePassword(username: String, password: String) async throws {
-        guard !password.isEmpty else { throw SetupError.emptyPassword }
-        guard let passwordData = password.data(using: .utf8) else {
+    private func saveKeychainItem(service: String, account: String, secret: String) throws {
+        guard let secretData = secret.data(using: .utf8) else {
             throw SetupError.passwordNotStored
         }
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: VPNPaths.keychainService,
-            kSecAttrAccount as String: username,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
         ]
 
         let existingStatus = SecItemCopyMatching(query as CFDictionary, nil)
         let writeStatus: OSStatus
         if existingStatus == errSecSuccess {
             let attributesToUpdate: [String: Any] = [
-                kSecValueData as String: passwordData,
+                kSecValueData as String: secretData,
             ]
             writeStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
         } else if existingStatus == errSecItemNotFound {
             var newItem = query
-            newItem[kSecValueData as String] = passwordData
+            newItem[kSecValueData as String] = secretData
             writeStatus = SecItemAdd(newItem as CFDictionary, nil)
         } else {
             writeStatus = existingStatus
@@ -366,7 +351,25 @@ final class VPNController: ObservableObject {
         guard verifyStatus == errSecSuccess else {
             throw SetupError.passwordNotStored
         }
+    }
 
+    func saveSecret(username: String, raw: String) throws {
+        let stripped = raw.filter { !$0.isWhitespace }
+        guard !stripped.isEmpty else { throw SetupError.emptySecret }
+        let secret: String
+        if stripped.hasPrefix("otpauth://") {
+            secret = stripped
+        } else {
+            secret = "base32:" + stripped.replacingOccurrences(of: "^base32:", with: "", options: .regularExpression)
+        }
+        try saveKeychainItem(service: VPNPaths.keychainTOTPService, account: username, secret: secret)
+        // Keychain wins: remove any stale fallback file only after Keychain write succeeds.
+        try? FileManager.default.removeItem(atPath: VPNPaths.secretFile)
+    }
+
+    func savePassword(username: String, password: String) async throws {
+        guard !password.isEmpty else { throw SetupError.emptyPassword }
+        try saveKeychainItem(service: VPNPaths.keychainService, account: username, secret: password)
         // Same semantics as the backbone: Keychain wins, so drop any stale file only after Keychain write succeeds.
         try? FileManager.default.removeItem(atPath: VPNPaths.passwordFile)
     }

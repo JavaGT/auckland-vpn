@@ -1906,10 +1906,11 @@ monitor_intent_up() {
 # prevents obviously doomed starts behind captive portals or dead Wi-Fi; it
 # does NOT prove general Internet health (consult §auto-heal).
 monitor_network_ready() {
-  local gw_if
+  local gw_if scutil_out
   gw_if="$(route_interface "$VPN_HOST" 2>/dev/null || true)"
   case "$gw_if" in ''|utun[0-9]*) return 1 ;; esac
-  /usr/sbin/scutil -r "$VPN_HOST" 2>/dev/null | /usr/bin/grep -q Reachable
+  scutil_out="$(/usr/sbin/scutil -r "$VPN_HOST" 2>/dev/null || true)"
+  /usr/bin/grep -q Reachable <<<"$scutil_out"
 }
 
 # One heal cycle over the EXISTING privileged surface only: helper stop,

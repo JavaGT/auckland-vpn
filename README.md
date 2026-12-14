@@ -20,6 +20,47 @@ sudo openconnect --protocol=fortinet --user=YOUR_USERNAME "connectvpn.auckland.a
 
 with a single, dependable command: `auckland-vpn start`.
 
+## Menu bar app (optional)
+
+Prefer a GUI? The optional menu bar app wraps the same `auckland-vpn`
+backbone script — connect/disconnect/restart, live status, logs, and setup
+(username, TOTP secret, password, and the privileged helper) from the menu
+bar. It needs macOS 14 or later, changes no VPN behaviour, and can launch
+at login if you enable it.
+
+Get it from the GitHub Releases page (tags named `menubar-v…`): download
+`AucklandVPN.zip`, verify it, unzip, and move **Auckland VPN.app** to
+/Applications. Release downloads are universal binaries (Apple Silicon and
+Intel):
+
+```bash
+shasum -a 256 -c AucklandVPN.zip.sha256   # run next to the downloaded files
+```
+
+The app checks GitHub for newer `menubar-v…` releases and verifies each
+update against its published SHA-256 checksum (`AucklandVPN.zip.sha256`)
+before installing it.
+
+> **Gatekeeper:** builds downloaded from GitHub are ad-hoc signed unless
+> built with a Developer ID, so macOS may warn on first launch.
+> Right-click the app → **Open** once to allow it.
+
+Build it yourself from a clone (universal binary by default; `--native`
+for a faster host-only build):
+
+```bash
+cd menubar && ./package.sh --zip   # writes build/AucklandVPN.zip + .sha256
+```
+
+To cut a release: bump `CFBundleShortVersionString` in
+`menubar/Info.plist`, then tag and push — CI fails if the tag and
+Info.plist disagree, runs the app self-tests, and uploads the zip and
+its SHA-256 to the release:
+
+```bash
+git tag menubar-v1.0.1 && git push origin menubar-v1.0.1
+```
+
 ## Why the old way was flakey
 
 - **You had to type a 2FA code by hand.** If it took too long, the code

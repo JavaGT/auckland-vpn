@@ -960,6 +960,70 @@ grep -Hn 'openconnect\|pkill' /etc/sudoers /etc/sudoers.d/* 2>/dev/null | grep N
 INSTALLER
 }
 
+# Quote one POSIX sh word with single quotes (safe for paths with spaces or
+# apostrophes when emitting a /bin/sh launcher script).
+sh_quote() {
+  local s="$1"
+  printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+# Stage the privileged helper, sudoers fragment, static installer, and a
+# POSIX-quoted launcher script into a fresh dir under the private STATE_DIR,
+# setting STAGE_DIR, STAGE_CALLER_UID, and STAGE_CALLER_GID (caller owns
+# cleanup). Shared by setup-sudo (terminal) and stage-sudo (GUI plumbing) so
+# both install byte-identical files.
+STAGE_DIR=""
+STAGE_CALLER_UID=""
+STAGE_CALLER_GID=""
+stage_sudo_files() {
+  # Resolve uid/gid ONCE, by absolute path, and validate them BEFORE they are
+  # used anywhere (they are passed as installer arguments and baked into the
+  # generated helper).
+  STAGE_CALLER_UID="$(/usr/bin/id -u)" || die "cannot determine your uid."
+  STAGE_CALLER_GID="$(/usr/bin/id -g)" || die "cannot determine your gid."
+  case "$STAGE_CALLER_UID" in ''|*[!0-9]*) die "unexpected uid: $STAGE_CALLER_UID" ;; esac
+  case "$STAGE_CALLER_GID" in ''|*[!0-9]*) die "unexpected gid: $STAGE_CALLER_GID" ;; esac
+
+  # Stage in the PRIVATE state dir, never /tmp: setup-sudo must not create
+  # files (even transient ones) in a world-writable, shared directory.
+  ensure_state_dir
+  STAGE_DIR="$(mktemp -d "$STATE_DIR/setup.XXXXXX")" || die "cannot create staging dir in $STATE_DIR"
+  generate_helper >"$STAGE_DIR/helper"
+  chmod 755 "$STAGE_DIR/helper"
+  # NOSETENV: sudo will never honour SETENV or a user-supplied environment
+  # for these commands. secure_path is command-scoped defence in depth (the
+  # helper also hardcodes PATH). Validated below before anything installs.
+  printf '%s ALL=(root) NOPASSWD:NOSETENV: %s start, %s stop\n' \
+    "$(whoami)" "$HELPER_BIN" "$HELPER_BIN" >"$STAGE_DIR/auckland-vpn"
+  printf 'Defaults!%s secure_path="/usr/bin:/bin:/usr/sbin:/sbin"\n' \
+    "$HELPER_BIN" >>"$STAGE_DIR/auckland-vpn"
+  if ! visudo -cf "$STAGE_DIR/auckland-vpn" >/dev/null; then
+    rm -rf "$STAGE_DIR"
+    STAGE_DIR=""
+    die "generated sudoers rule failed 'visudo -cf'; nothing was installed."
+  fi
+
+  # Static installer body + all values as positional parameters: nothing is
+  # interpolated into the emitted installer script, so apostrophes/spaces in
+  # any path are harmless (the old inline-quoted lines broke silently on them).
+  generate_installer >"$STAGE_DIR/install.sh"
+
+  # Tiny POSIX /bin/sh wrapper for GUI callers (stage-sudo) that passes all 12
+  # positional parameters with safe single-quote escaping.
+  {
+    printf '%s\n' '#!/bin/sh'
+    printf '%s\n' 'set -eu'
+    printf 'exec /bin/sh %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+      "$(sh_quote "$STAGE_DIR/install.sh")" \
+      "$(sh_quote "$STAGE_CALLER_UID")" "$(sh_quote "$STAGE_CALLER_GID")" \
+      "$(sh_quote "$HELPER_DIR")" "$(sh_quote "$LOG_DIR")" "$(sh_quote "$LOG_FILE")" \
+      "$(sh_quote "$SCRIPT_PATH")" "$(sh_quote "$STAGED_VPNC_SCRIPT")" \
+      "$(sh_quote "$PID_FILE")" "$(sh_quote "$HELPER_BIN")" "$(sh_quote "$SUDOERS_FILE")" \
+      "$(sh_quote "$STAGE_DIR/helper")" "$(sh_quote "$STAGE_DIR/auckland-vpn")"
+  } >"$STAGE_DIR/run-install.sh"
+  chmod 700 "$STAGE_DIR/run-install.sh"
+}
+
 # Canonical privileged setup: generates helper + sudoers fragment into a temp
 # dir, validates the sudoers syntax with visudo -cf, then installs BOTH in a
 # single sudo interaction. Never appends to /etc/sudoers.
@@ -980,41 +1044,13 @@ cmd_setup_sudo() {
   openconnect_supports_pid_file \
     || die "$OPENCONNECT_BIN lacks --pid-file (needed for safe stop). Run: brew upgrade openconnect"
 
-  # Resolve uid/gid ONCE, by absolute path, and validate them BEFORE they are
-  # used anywhere (they are passed as installer arguments and baked into the
-  # generated helper).
-  local caller_uid caller_gid
-  caller_uid="$(/usr/bin/id -u)" || die "cannot determine your uid."
-  caller_gid="$(/usr/bin/id -g)" || die "cannot determine your gid."
-  case "$caller_uid" in ''|*[!0-9]*) die "unexpected uid: $caller_uid" ;; esac
-  case "$caller_gid" in ''|*[!0-9]*) die "unexpected gid: $caller_gid" ;; esac
-
-  # Stage in the PRIVATE state dir, never /tmp: setup-sudo must not create
-  # files (even transient ones) in a world-writable, shared directory.
-  ensure_state_dir
-  local tmp
-  tmp="$(mktemp -d "$STATE_DIR/setup.XXXXXX")" || die "cannot create staging dir in $STATE_DIR"
+  stage_sudo_files
+  local tmp="$STAGE_DIR"
   trap 'rm -rf "$tmp"' EXIT
-  generate_helper >"$tmp/helper"
-  chmod 755 "$tmp/helper"
-  # NOSETENV: sudo will never honour SETENV or a user-supplied environment
-  # for these commands. secure_path is command-scoped defence in depth (the
-  # helper also hardcodes PATH). Validated below before anything installs.
-  printf '%s ALL=(root) NOPASSWD:NOSETENV: %s start, %s stop\n' \
-    "$(whoami)" "$HELPER_BIN" "$HELPER_BIN" >"$tmp/auckland-vpn"
-  printf 'Defaults!%s secure_path="/usr/bin:/bin:/usr/sbin:/sbin"\n' \
-    "$HELPER_BIN" >>"$tmp/auckland-vpn"
-  visudo -cf "$tmp/auckland-vpn" >/dev/null \
-    || die "generated sudoers rule failed 'visudo -cf'; nothing was installed."
-
-  # Static installer body + all values as positional parameters: nothing is
-  # interpolated into the emitted script, so apostrophes/spaces in any path
-  # are harmless (the old inline-quoted lines broke silently on them).
-  generate_installer >"$tmp/install.sh"
 
   echo "Installing root-owned helper + restricted sudoers rule (one sudo prompt)..."
   "$SUDO_BIN" sh "$tmp/install.sh" \
-    "$caller_uid" "$caller_gid" \
+    "$STAGE_CALLER_UID" "$STAGE_CALLER_GID" \
     "$HELPER_DIR" "$LOG_DIR" "$LOG_FILE" \
     "$SCRIPT_PATH" "$STAGED_VPNC_SCRIPT" \
     "$PID_FILE" "$HELPER_BIN" "$SUDOERS_FILE" \
@@ -1022,6 +1058,7 @@ cmd_setup_sudo() {
     || die "privileged install failed."
   trap - EXIT
   rm -rf "$tmp"
+  STAGE_DIR=""
   echo "Done. Passwordless sudo is now limited to exactly:"
   echo "  sudo -n $HELPER_BIN start"
   echo "  sudo -n $HELPER_BIN stop"
@@ -1032,6 +1069,30 @@ cmd_setup_sudo() {
   echo "generation time, including the staged vpnc-script copy."
   echo "If any legacy-rule lines were printed above, remove them:"
   echo "  sudo visudo (for /etc/sudoers) or: sudo rm /etc/sudoers.d/<offending-file>"
+}
+
+# Hidden plumbing for the menu bar app (not in usage): run the same gates +
+# staging as setup-sudo, but instead of sudo-installing, print a KEY=value
+# block describing the staged files and exit. The GUI caller runs
+# INSTALL_SCRIPT as root itself (native auth dialog), verifies with
+# 'sudo -n -l', then removes STAGE_DIR. No trap here: the caller owns cleanup.
+cmd_stage_sudo() {
+  [ "$(/usr/bin/id -u)" -ne 0 ] || die "run this as your normal user, not as root."
+  if [ -n "${AUCKLAND_VPN_HELPER_BIN:-}" ]; then
+    die "stage-sudo requires the canonical helper path (/private/etc/auckland-vpn/helper); unset AUCKLAND_VPN_HELPER_BIN to install."
+  fi
+  require_prereqs
+  require_vpn_user
+  openconnect_supports_pid_file \
+    || die "$OPENCONNECT_BIN lacks --pid-file (needed for safe stop). Run: brew upgrade openconnect"
+  stage_sudo_files
+  printf 'STAGE_DIR=%s\n' "$STAGE_DIR"
+  printf 'INSTALL_SCRIPT=%s/run-install.sh\n' "$STAGE_DIR"
+  printf 'HELPER_SRC=%s/helper\n' "$STAGE_DIR"
+  printf 'SUDOERS_SRC=%s/auckland-vpn\n' "$STAGE_DIR"
+  printf 'HELPER_BIN=%s\n' "$HELPER_BIN"
+  printf 'SUDOERS_FILE=%s\n' "$SUDOERS_FILE"
+  printf 'LOG_FILE=%s\n' "$LOG_FILE"
 }
 
 # Truthful status: distinguish connected (live process + connected evidence
@@ -1104,17 +1165,26 @@ cmd_secret() {
   echo "Saved TOTP secret to $SECRET_FILE (mode 600)."
 }
 
-# Append VPN_USER=<value> to the config file atomically (fresh copy in the
-# same dir, mode 600, rename into place — no partial file, no symlink chase).
+# Write VPN_USER=<value> to the config file atomically (replacing any existing
+# VPN_USER= line, mode 600, rename into place — no partial file, no symlink chase).
 save_vpn_user_to_config() {
   ensure_config_dir
-  local tmp existing=""
-  if [ -f "$CONFIG_FILE" ]; then
-    existing="$(cat "$CONFIG_FILE")"
+  if [ -L "$CONFIG_FILE" ]; then
+    die "$CONFIG_FILE is a symlink — refusing to overwrite it (possible tampering). Remove it and re-run."
   fi
+  local tmp line
   tmp="$(mktemp "$CONFIG_DIR/.auckland-vpn.XXXXXX")" || die "cannot create temp file in $CONFIG_DIR"
-  if ! { { [ -n "$existing" ] && printf '%s\n' "$existing"; printf 'VPN_USER=%s\n' "$VPN_USER"; } >"$tmp" \
-       && chmod 600 "$tmp" && mv -f "$tmp" "$CONFIG_FILE"; }; then
+  if ! {
+    if [ -f "$CONFIG_FILE" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+          VPN_USER=*) continue ;;
+        esac
+        printf '%s\n' "$line"
+      done <"$CONFIG_FILE"
+    fi
+    printf 'VPN_USER=%s\n' "$VPN_USER"
+  } >"$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$CONFIG_FILE"; then
     rm -f "$tmp"
     die "could not update $CONFIG_FILE"
   fi
@@ -1140,15 +1210,20 @@ cmd_setup() {
   echo "Enter your University of Auckland password."
   echo "It is stored in your macOS Keychain (you'll get a system prompt to allow it)."
   read -rs -p "> " PASS; echo
-  # Trim stray whitespace: a pasted trailing space is a stored bad credential.
-  PASS="${PASS#"${PASS%%[![:space:]]*}"}"
-  PASS="${PASS%"${PASS##*[![:space:]]}"}"
   [ -z "$PASS" ] && die "no password entered; aborted."
   # Keychain errors go to our private state dir — this tool must not leave
   # files in /tmp (world-writable, wiped on reboot).
   ensure_state_dir
   local keyerr="$STATE_DIR/keychain-error.txt"
-  if security add-generic-password -a "$VPN_USER" -s "$KEYCHAIN_SVC" -w "$PASS" -U 2>"$keyerr"; then
+  # Pass the password over stdin via 'security -i' so it never appears in
+  # process argv / 'ps' output. Escape backslashes and double quotes for
+  # security's interactive command parser.
+  local escaped_pass="$PASS"
+  escaped_pass="${escaped_pass//\\/\\\\}"
+  escaped_pass="${escaped_pass//\"/\\\"}"
+  if printf 'add-generic-password -a "%s" -s "%s" -w "%s" -U\n' \
+      "$VPN_USER" "$KEYCHAIN_SVC" "$escaped_pass" \
+      | security -i >/dev/null 2>"$keyerr"; then
     rm -f "$keyerr"
     # Keychain now holds the CURRENT password; a leftover file from an earlier
     # fallback would be ignored anyway (Keychain wins) — delete it so it can't
@@ -2042,11 +2117,12 @@ cmd_monitor() {
 cmd_pin() {
   command -v openssl >/dev/null 2>&1 \
     || die "openssl not found (macOS ships it at /usr/bin/openssl)."
-  local fp
-  # pipefail + an explicit emptiness check: a failed fetch must say WHY it is
-  # failing instead of exiting silently via a swallowed pipeline status.
-  fp="$(echo | openssl s_client -connect "$VPN_HOST:443" -servername "$VPN_HOST" 2>/dev/null \
-        | awk '/-----BEGIN CERTIFICATE-----/{f=1} f{print} /-----END CERTIFICATE-----/{exit}' \
+  local raw fp
+  # Capture s_client output before awk so awk's early exit never SIGPIPEs
+  # openssl s_client under 'set -o pipefail'.
+  raw="$(openssl s_client -connect "$VPN_HOST:443" -servername "$VPN_HOST" </dev/null 2>/dev/null || true)"
+  [ -n "$raw" ] || die "could not fetch certificate for $VPN_HOST (network/DNS up?)"
+  fp="$(awk '/-----BEGIN CERTIFICATE-----/{f=1} f{print} /-----END CERTIFICATE-----/{exit}' <<<"$raw" \
         | openssl x509 -noout -fingerprint -sha256 2>/dev/null \
         | sed 's/.*Fingerprint=//' | tr -d ':' | awk '{print "sha256:"$1}')" \
     || die "could not fetch certificate for $VPN_HOST (network/DNS up?)"
@@ -2364,22 +2440,34 @@ cmd_update() {
   fi
   echo "Checking for updates from github.com/$repo@$branch ..."
   ensure_state_dir
-  local tmp="$STATE_DIR/auckland-vpn.new"
-  curl -fsSL "$url" -o "$tmp" || die "download failed from $url (network/DNS up?)"
-  bash -n "$tmp" || die "downloaded script failed syntax check; not installing."
+  local tmp
+  tmp="$(mktemp "$STATE_DIR/auckland-vpn.new.XXXXXX")" || die "cannot create temp file in $STATE_DIR"
+  if ! curl -fsSL "$url" -o "$tmp"; then
+    rm -f "$tmp"
+    die "download failed from $url (network/DNS up?)"
+  fi
+  if ! bash -n "$tmp"; then
+    rm -f "$tmp"
+    die "downloaded script failed syntax check; not installing."
+  fi
   if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
     echo "Already up to date ($target)."
     rm -f "$tmp"
     return 0
   fi
-  chmod +x "$tmp"
+  # Explicit 755 (not +x): script runs under umask 077, where chmod +x leaves
+  # mode 700 — which breaks execution if sudo cp creates a root-owned target.
+  chmod 755 "$tmp"
   if cp "$tmp" "$target" 2>/dev/null; then
-    :
+    chmod 755 "$target" 2>/dev/null || true
   else
     echo "Need sudo to write $target ..."
-    "$SUDO_BIN" cp "$tmp" "$target" || die "could not install update to $target"
+    if ! "$SUDO_BIN" cp "$tmp" "$target"; then
+      rm -f "$tmp"
+      die "could not install update to $target"
+    fi
+    "$SUDO_BIN" chmod 755 "$target" || true
   fi
-  chmod +x "$target" 2>/dev/null || "$SUDO_BIN" chmod +x "$target"
   rm -f "$tmp"
   echo "Updated $target."
   echo "If you use passwordless start, re-run: auckland-vpn setup-sudo"
@@ -2423,6 +2511,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
     setup)       cmd_setup ;;
     setup-sudo)  cmd_setup_sudo ;;
+    stage-sudo)  cmd_stage_sudo ;;  # hidden GUI plumbing (see function comment)
     start)       cmd_start ;;
     stop)        cmd_stop ;;
     restart)     cmd_restart ;;

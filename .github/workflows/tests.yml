@@ -16,5 +16,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ensure ShellCheck
         run: command -v shellcheck >/dev/null || brew install shellcheck
+      - name: ShellCheck installer and packaging scripts
+        run: shellcheck install.sh menubar/package.sh
       - name: Run test suite
         run: tests/run-tests.sh
+
+  menubar:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Menubar self-tests and build
+        run: |
+          cd menubar
+          swift run SelfTest
+          swift build --product AucklandVPN

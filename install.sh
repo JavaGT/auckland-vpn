@@ -12,6 +12,23 @@ set -euo pipefail
 REPO="JavaGT/auckland-vpn"
 RAW_BASE="https://raw.githubusercontent.com/$REPO/main"
 
+DOWNLOAD_TMP=""
+CONFIG_TMP=""
+cleanup_temps() {
+  if [ -n "$DOWNLOAD_TMP" ]; then rm -f "$DOWNLOAD_TMP"; fi
+  if [ -n "$CONFIG_TMP" ]; then rm -f "$CONFIG_TMP"; fi
+}
+trap cleanup_temps EXIT
+
+# Optional username argument: fail fast before installing anything.
+VPN_USER_ARG="${1:-}"
+if [ -n "$VPN_USER_ARG" ]; then
+  if ! [[ "$VPN_USER_ARG" =~ ^[A-Za-z0-9@._-]+$ ]]; then
+    echo "Error: invalid username '$VPN_USER_ARG' — use only letters, digits, and @ . _ -" >&2
+    exit 1
+  fi
+fi
+
 # 1. Homebrew (if missing)
 if ! command -v brew >/dev/null 2>&1; then
   echo "Homebrew not found — installing Homebrew..."
@@ -45,16 +62,40 @@ if [ -f "$SCRIPT_DIR/auckland-vpn" ]; then
   cp "$SCRIPT_DIR/auckland-vpn" "$BIN_DIR/auckland-vpn"
 else
   echo "Downloading auckland-vpn from github.com/$REPO..."
-  curl -fsSL "$RAW_BASE/auckland-vpn" -o "$BIN_DIR/auckland-vpn"
+  DOWNLOAD_TMP="$(mktemp "$BIN_DIR/.auckland-vpn.XXXXXX")"
+  curl -fsSL "$RAW_BASE/auckland-vpn" -o "$DOWNLOAD_TMP"
+  if ! bash -n "$DOWNLOAD_TMP"; then
+    echo "Error: downloaded auckland-vpn failed bash -n syntax check; not installing." >&2
+    exit 1
+  fi
+  chmod 755 "$DOWNLOAD_TMP"
+  mv -f "$DOWNLOAD_TMP" "$BIN_DIR/auckland-vpn"
+  DOWNLOAD_TMP=""
 fi
-chmod +x "$BIN_DIR/auckland-vpn"
+chmod 755 "$BIN_DIR/auckland-vpn"
 echo "Installed to $BIN_DIR/auckland-vpn"
 
 # 4. Optional: save VPN username (./install.sh myusername)
-if [ "${1:-}" != "" ]; then
-  mkdir -p "$HOME/.config/auckland-vpn"
-  echo "VPN_USER=$1" > "$HOME/.config/auckland-vpn/config"
-  echo "Saved VPN_USER=$1 to ~/.config/auckland-vpn/config"
+# The config file may hold other lines — replace only the VPN_USER= line
+# (or append one), atomically via a temp file in the same directory.
+if [ -n "$VPN_USER_ARG" ]; then
+  umask 077
+  CONFIG_DIR="$HOME/.config/auckland-vpn"
+  CONFIG_FILE="$CONFIG_DIR/config"
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+  CONFIG_TMP="$(mktemp "$CONFIG_DIR/.config.XXXXXX")"
+  if [ -f "$CONFIG_FILE" ]; then
+    grep -v '^[[:space:]]*VPN_USER=' "$CONFIG_FILE" > "$CONFIG_TMP" || true
+  else
+    : > "$CONFIG_TMP"
+  fi
+  printf 'VPN_USER=%s\n' "$VPN_USER_ARG" >> "$CONFIG_TMP"
+  chmod 600 "$CONFIG_TMP"
+  mv -f "$CONFIG_TMP" "$CONFIG_FILE"
+  CONFIG_TMP=""
+  chmod 600 "$CONFIG_FILE"
+  echo "Saved VPN_USER=$VPN_USER_ARG to ~/.config/auckland-vpn/config"
 fi
 
 echo ""

@@ -1618,6 +1618,80 @@ run_test() {
   fi
 }
 
+test_stage_sudo_contract() {
+  local box out status stage_dir install_script helper_src sudoers_src
+  box="$(new_sandbox stage-sudo)"
+  make_openconnect_stub "$box/bin/openconnect"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+
+  out="$(AUCKLAND_VPN_HELPER_BIN="$box/evil-helper" cmd_stage_sudo 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'stage-sudo accepted an overridden helper path'
+  assert_contains "$out" 'stage-sudo requires the canonical helper path'
+
+  out="$(cmd_stage_sudo 2>&1)"
+  status=$?
+  [ "$status" -eq 0 ] || fail "stage-sudo failed (exit $status): $out"
+  assert_contains "$out" 'STAGE_DIR='
+  assert_contains "$out" 'INSTALL_SCRIPT='
+  assert_contains "$out" 'HELPER_SRC='
+  assert_contains "$out" 'SUDOERS_SRC='
+  assert_contains "$out" 'LOG_FILE='
+
+  stage_dir="$(printf '%s\n' "$out" | sed -n 's/^STAGE_DIR=//p')"
+  install_script="$(printf '%s\n' "$out" | sed -n 's/^INSTALL_SCRIPT=//p')"
+  helper_src="$(printf '%s\n' "$out" | sed -n 's/^HELPER_SRC=//p')"
+  sudoers_src="$(printf '%s\n' "$out" | sed -n 's/^SUDOERS_SRC=//p')"
+  [ -d "$stage_dir" ] || fail "STAGE_DIR missing: $stage_dir"
+  [ -f "$install_script" ] || fail "INSTALL_SCRIPT missing: $install_script"
+  [ -f "$helper_src" ] || fail "HELPER_SRC missing: $helper_src"
+  [ -f "$sudoers_src" ] || fail "SUDOERS_SRC missing: $sudoers_src"
+  sh -n "$install_script" || fail "INSTALL_SCRIPT failed sh -n"
+  rm -rf "$stage_dir"
+}
+
+test_save_vpn_user_replaces_existing() {
+  local box count
+  box="$(new_sandbox save-vpn-user)"
+  source_cli "$box"
+  ensure_config_dir
+  printf '# user comment\nVPN_USER=olduser\n' >"$CONFIG_FILE"
+  VPN_USER="newuser"
+  save_vpn_user_to_config
+  count="$(grep -c '^VPN_USER=' "$CONFIG_FILE")"
+  [ "$count" -eq 1 ] || fail "expected 1 VPN_USER line, got $count"
+  grep -q '^VPN_USER=newuser$' "$CONFIG_FILE" || fail 'new VPN_USER not written'
+  grep -q '^# user comment$' "$CONFIG_FILE" || fail 'existing comment was lost'
+  VPN_USER=""
+  load_config
+  [ "$VPN_USER" = "newuser" ] || fail "load_config read '$VPN_USER' instead of newuser"
+}
+
+test_update_sets_mode_755() {
+  local box target perms
+  box="$(new_sandbox update-mode)"
+  source_cli "$box"
+  target="$box/bin/auckland-vpn"
+  printf '#!/usr/bin/env bash\n# old version\n' >"$target"
+  chmod 700 "$target"
+  cat >"$box/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; break; fi
+  shift
+done
+printf '#!/usr/bin/env bash\n# updated version\n' >"$1"
+STUB
+  chmod +x "$box/bin/curl"
+  export PATH="$box/bin:$PATH"
+  cmd_update >/dev/null 2>&1 || fail 'cmd_update failed'
+  perms="$(stat -f '%Lp' "$target")"
+  [ "$perms" = "755" ] || fail "expected mode 755 after update, got $perms"
+}
+
 tests=(
   test_static_wrapper
   test_static_generated_helper
@@ -1663,6 +1737,9 @@ tests=(
   test_monitor_circuit_half_open
   test_monitor_network_deferral_preserves_budget
   test_tests_dir_promoted_and_ci_runnable
+  test_stage_sudo_contract
+  test_save_vpn_user_replaces_existing
+  test_update_sets_mode_755
 )
 
 # Usage: tests/run-tests.sh [substring ...]

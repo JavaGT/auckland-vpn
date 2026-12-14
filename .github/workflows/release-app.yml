@@ -1,0 +1,67 @@
+name: Build menu bar app
+
+# The in-app updater looks for releases tagged menubar-v<version> carrying
+# an AucklandVPN.zip asset. Tag one (after bumping CFBundleShortVersionString
+# in menubar/Info.plist) with:
+#   git tag menubar-v1.0.0 && git push origin menubar-v1.0.0
+on:
+  push:
+    tags:
+      - "menubar-v*"
+
+jobs:
+  build:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches Info.plist version
+        run: |
+          EXPECTED="menubar-v$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' menubar/Info.plist)"
+          if [ "$GITHUB_REF_NAME" != "$EXPECTED" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Info.plist version (expected $EXPECTED). Bump CFBundleShortVersionString in menubar/Info.plist and re-tag."
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME matches Info.plist."
+
+      - name: Self tests
+        run: |
+          cd menubar
+          swift run SelfTest
+
+      # DEVELOPER_ID_APP is optional: when the secret is unset the variable
+      # is empty and package.sh falls back to ad-hoc signing.
+      - name: Build and package
+        env:
+          DEVELOPER_ID_APP: ${{ secrets.DEVELOPER_ID_APP }}
+        run: |
+          cd menubar
+          ./package.sh --zip
+
+      # Notarization is optional: skipped cleanly unless Apple credentials
+      # are configured as secrets (APPLE_ID, APPLE_TEAM_ID,
+      # APPLE_APP_SPECIFIC_PASSWORD).
+      - name: Notarize (optional)
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [ -z "${APPLE_ID:-}" ]; then
+            echo "No notarization credentials configured — skipping notarization."
+            exit 0
+          fi
+          xcrun notarytool submit menubar/build/AucklandVPN.zip \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" --wait
+          xcrun stapler staple menubar/build/AucklandVPN.zip
+
+      - name: Create release and upload assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Auckland VPN menu bar app $TAG"
+          gh release upload "$TAG" menubar/build/AucklandVPN.zip menubar/build/AucklandVPN.zip.sha256 --clobber

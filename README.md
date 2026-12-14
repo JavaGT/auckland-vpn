@@ -4,6 +4,18 @@
 
 ## Install
 
+### Homebrew (recommended)
+
+```bash
+# CLI
+brew install javagt/tap/auckland-vpn
+
+# Menu bar app (macOS 14+, universal binary)
+brew install --cask javagt/tap/auckland-vpn
+```
+
+### One-liner (without tapping)
+
 ```bash
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/JavaGT/auckland-vpn/main/install.sh)"
 ```
@@ -28,7 +40,13 @@ backbone script — connect/disconnect/restart, live status, logs, and setup
 bar. It needs macOS 14 or later, changes no VPN behaviour, and can launch
 at login if you enable it.
 
-Get it from the GitHub Releases page (tags named `menubar-v…`): download
+Install via Homebrew Cask:
+
+```bash
+brew install --cask javagt/tap/auckland-vpn
+```
+
+Or get it directly from the GitHub Releases page (tags named `menubar-v…`): download
 `AucklandVPN.zip`, verify it, unzip, and move **Auckland VPN.app** to
 /Applications. Release downloads are universal binaries (Apple Silicon and
 Intel):

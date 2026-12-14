@@ -65,3 +65,37 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Auckland VPN menu bar app $TAG"
           gh release upload "$TAG" menubar/build/AucklandVPN.zip menubar/build/AucklandVPN.zip.sha256 --clobber
+
+      # Optional: auto-update Formula/auckland-vpn.rb and Casks/auckland-vpn.rb
+      # in JavaGT/homebrew-tap when HOMEBREW_TAP_TOKEN (PAT with contents:write
+      # on homebrew-tap) is configured.
+      - name: Update Homebrew tap (optional)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "No HOMEBREW_TAP_TOKEN configured — skipping Homebrew tap bump."
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#menubar-v}"
+          CASK_SHA="$(awk '{print $1}' menubar/build/AucklandVPN.zip.sha256)"
+          TARBALL_SHA="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz" | shasum -a 256 | awk '{print $1}')"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/JavaGT/homebrew-tap.git" /tmp/homebrew-tap
+          cd /tmp/homebrew-tap
+          /usr/bin/ruby -i -pe '
+            gsub(/menubar-v[0-9.]+\.tar\.gz/, "menubar-v'"$VERSION"'.tar.gz")
+            gsub(/^  version ".*"/, "  version \"'"$VERSION"'\"")
+            gsub(/^  sha256 ".*"/, "  sha256 \"'"$TARBALL_SHA"'\"")
+          ' Formula/auckland-vpn.rb
+          /usr/bin/ruby -i -pe '
+            gsub(/^  version ".*"/, "  version \"'"$VERSION"'\"")
+            gsub(/^  sha256 ".*"/, "  sha256 \"'"$CASK_SHA"'\"")
+          ' Casks/auckland-vpn.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/auckland-vpn.rb Casks/auckland-vpn.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "Bump auckland-vpn formula & cask to ${VERSION}"
+            git push origin main
+          fi

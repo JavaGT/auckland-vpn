@@ -232,9 +232,19 @@ inspect it, but pinning is not used.
 - **Stale privileged operation locks fail closed.** If the helper is killed
   while starting or stopping, a later operation may report a stale or corrupt
   lock under `/private/etc/auckland-vpn/operation.lock`. First verify no
-  `auckland-vpn` helper operation is running; then inspect and remove that
-  lock directory as root before retrying. The helper never reclaims it
-  automatically because competing cleanup can allow two operations to run.
+  `auckland-vpn` helper operation is running (the error names the holder
+  pid — check it with `ps -p <pid> -o pid,command=`); then inspect and
+  remove that lock directory as root (`sudo rm -rf
+  /private/etc/auckland-vpn/operation.lock`) before retrying. The helper
+  never reclaims it automatically because competing cleanup can allow two
+  operations to run. `auckland-vpn setup-sudo` does **not** clear this lock
+  (it reinstalls the helper and truncates the pidfile), so don't use it for
+  lock recovery. A merely *in-progress* helper operation is different:
+  `start`/`stop` wait briefly for it to finish before giving up.
+- **Run the wrapper as your normal user, not with sudo.** `start`, `stop`
+  and `restart` refuse a root caller: the privileged helper does the root
+  step and pins the invoking uid/gid, so `sudo auckland-vpn restart`
+  always fails the caller check — re-running `setup-sudo` cannot fix it.
 - **After upgrading this tool, or after `brew upgrade openconnect`, re-run
   `auckland-vpn setup-sudo`.** The privileged helper embeds the log path and
   other settings at install time, and it uses its own root-owned **copy** of

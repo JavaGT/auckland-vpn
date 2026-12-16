@@ -409,6 +409,79 @@ report_start_failure() {
   exit 1
 }
 
+# 'start'/'stop' (and therefore 'restart') must run as the normal user: the
+# helper performs the privileged step and pins the invoking uid/gid to the
+# account setup-sudo baked in. Running the wrapper itself under sudo makes
+# the helper reject its caller (0:0) — historically misread as a broken
+# install and 'fixed' by re-running setup-sudo, which changes nothing.
+refuse_if_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    die "run 'auckland-vpn $1' as your normal user, not with sudo — the privileged helper does the root step and rejects a root caller. Re-run without sudo."
+  fi
+}
+
+# Bounded wait for a helper operation that is merely IN PROGRESS: a start
+# can hold the helper operation lock for ~30s while openconnect connects,
+# so an immediate second command used to fail with 'try again shortly'
+# and a misleading setup-sudo suggestion. The wait is wrapper-side only —
+# the helper stays fail-fast and fail-closed, and a stale/dead lock is
+# never waited on or reclaimed automatically (see generate_helper).
+HELPER_LOCK_RETRIES=${HELPER_LOCK_RETRIES:-60}   # x 0.5s, capped at 120 below
+
+helper_lock_retry_budget() {
+  local n="${HELPER_LOCK_RETRIES:-60}"
+  case "$n" in ''|*[!0-9]*) n=60 ;; esac
+  if [ "$n" -gt 120 ]; then n=120; fi
+  printf '%s\n' "$n"
+}
+
+# Holder pid from a helper lock error ('in progress (pid N)' or 'names
+# dead pid N'); empty when the error names no holder.
+helper_lock_holder() {
+  if [[ "$1" =~ operation\ is\ in\ progress\ \(pid\ ([0-9]+)\) ]] \
+      || [[ "$1" =~ names\ dead\ pid\ ([0-9]+) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+  return 0
+}
+
+# Actionable recovery for a held/stale helper operation lock. Deliberately
+# does NOT suggest setup-sudo: reinstalling does not clear the lock, and it
+# truncates the pidfile, orphaning a live tunnel's record.
+print_helper_lock_recovery() {
+  local holder
+  holder="$(helper_lock_holder "$1")"
+  echo "The privileged helper operation lock at $HELPER_DIR/operation.lock is held or stale." >&2
+  if [ -n "$holder" ]; then
+    echo "Inspect the holder first:  ps -p $holder -o pid,command=" >&2
+  fi
+  echo "If no helper operation is running (the holder is gone, or that pid is not this helper), remove the stale lock as root:" >&2
+  echo "  sudo rm -rf '$HELPER_DIR/operation.lock'" >&2
+  echo "Then retry the command. ('auckland-vpn setup-sudo' does not clear this lock.)" >&2
+}
+
+# Classify a failed 'helper stop' by the helper's own error instead of
+# blaming the pidfile/sudoers rule for every failure mode.
+print_helper_stop_failure() {
+  local err="$1"
+  case "$err" in
+    *"operation lock"*|*"operation is in progress"*)
+      if [ -n "$err" ]; then printf '%s\n' "$err" >&2; fi
+      print_helper_lock_recovery "$err"
+      ;;
+    *"does not match the installed caller"*)
+      if [ -n "$err" ]; then printf '%s\n' "$err" >&2; fi
+      echo "Re-run 'auckland-vpn stop' as your normal user, not with sudo. (Only if your account uid/gid changed: re-run 'auckland-vpn setup-sudo' as that user.)" >&2
+      ;;
+    *)
+      if [ -n "$err" ]; then printf '%s\n' "$err" >&2; fi
+      echo "Warning: '$HELPER_BIN stop' failed (missing/stale/corrupt pidfile," >&2
+      echo "         or sudoers rule?). NOT pattern-killing — fix the helper:" >&2
+      echo "           auckland-vpn setup-sudo" >&2
+      ;;
+  esac
+}
+
 # Refuse to stack a second tunnel on top of a healthy one: two openconnects
 # fight over utun/DNS/routes. Use 'restart' to replace a running tunnel.
 refuse_if_already_running() {
@@ -562,7 +635,7 @@ acquire_lock() {
         ;;
       *)
         if kill -0 "$holder" 2>/dev/null; then
-          die "another start/stop operation is in progress (pid $holder); try again shortly."
+          die "another start/stop operation is in progress (pid $holder); try again shortly, or if that pid is not a helper operation (/bin/ps -p $holder -o command=), inspect and remove the lock at $OP_LOCK manually as root."
         fi
         die "operation lock at $OP_LOCK names dead pid $holder; verify no helper operation is running, then inspect and remove the lock manually as root."
         ;;
@@ -838,7 +911,7 @@ main() {
   # they must match what was baked in at generation time (a sudoers rule
   # copied to another account must not drive this helper).
   if [ "${SUDO_UID:-}" != "$CALLER_UID" ] || [ "${SUDO_GID:-}" != "$CALLER_GID" ]; then
-    die "invoking uid/gid (${SUDO_UID:-unset}:${SUDO_GID:-unset}) does not match the installed caller ($CALLER_UID:$CALLER_GID); re-run: auckland-vpn setup-sudo"
+    die "invoking uid/gid (${SUDO_UID:-unset}:${SUDO_GID:-unset}) does not match the installed caller ($CALLER_UID:$CALLER_GID); if you ran 'auckland-vpn' itself with sudo, re-run it as your normal user without sudo — otherwise re-run: auckland-vpn setup-sudo"
   fi
   case "$1" in
     start) cmd_start ;;
@@ -1309,10 +1382,19 @@ try_helper_start_n() { # try_helper_start_n <password> <token>
   HELPER_START_ERR="$(printf '%s\n%s\n' "$1" "$2" | "$SUDO_BIN" -n "$HELPER_BIN" start 2>&1 >/dev/null)"
 }
 
+# 'helper stop' twin of try_helper_start_n: capture merged output so the
+# caller can classify a failure (lock contention vs stale lock vs caller
+# mismatch) instead of guessing, and still show 'Disconnected.' on success.
+HELPER_STOP_OUT=""
+try_helper_stop_n() {
+  HELPER_STOP_OUT="$("$SUDO_BIN" -n "$HELPER_BIN" stop 2>&1)"
+}
+
 cmd_start() {
   # Gates first, in the right order: who are you, is everything installed —
   # all BEFORE any sudo interaction (a missing binary must never masquerade
   # as a sudo problem).
+  refuse_if_root start
   require_vpn_user
   require_prereqs
   # TOTP secret: Keychain first, then the protected-file fallback.
@@ -1355,8 +1437,27 @@ cmd_start() {
   # required" means the rule isn't (yet) usable → ask once via plain sudo;
   # any other failure (helper died, bad args, sudoers denial) is reported
   # from the log instead of being misread as a missing password prompt.
-  local passwordless=1
-  if ! try_helper_start_n "$PASS" "$token"; then
+  local passwordless=1 lock_tries=0 holder="" budget started=0
+  budget="$(helper_lock_retry_budget)"
+  while [ "$started" -eq 0 ]; do
+    if try_helper_start_n "$PASS" "$token"; then
+      started=1
+      continue
+    fi
+    # Another helper operation (start/stop) may legitimately hold the
+    # helper lock for ~30s: wait it out (bounded) instead of failing. A
+    # stale/dead lock is NOT waited on; it falls through to the recovery
+    # instructions below.
+    holder="$(helper_lock_holder "$HELPER_START_ERR")"
+    if [ -n "$holder" ] && [ "$lock_tries" -lt "$budget" ] \
+        && kill -0 "$holder" 2>/dev/null; then
+      if [ "$lock_tries" -eq 0 ]; then
+        echo "Waiting for the helper operation (pid $holder) to finish..." >&2
+      fi
+      lock_tries=$((lock_tries + 1))
+      sleep 0.5
+      continue
+    fi
     if [ -t 0 ] && [[ "$HELPER_START_ERR" == *"a password is required"* ]]; then
       passwordless=0
       echo "(Passwordless sudo not set up — asking for your Mac password once.)"
@@ -1364,10 +1465,19 @@ cmd_start() {
         report_start_failure   # exits
       fi
     else
+      case "$HELPER_START_ERR" in
+        *"operation lock"*|*"operation is in progress"*)
+          # Not a tunnel failure: do not dress lock contention up as one.
+          [ -n "$HELPER_START_ERR" ] && echo "$HELPER_START_ERR" >&2
+          print_helper_lock_recovery "$HELPER_START_ERR"
+          exit 1
+          ;;
+      esac
       [ -n "$HELPER_START_ERR" ] && echo "$HELPER_START_ERR" >&2
       report_start_failure   # exits
     fi
-  fi
+    started=1   # plain-sudo path succeeded (its failure exits above)
+  done
 
   # Launch succeeded; now confirm the tunnel actually came up before any
   # green light (wrong password / expired TOTP surface here).
@@ -1393,6 +1503,7 @@ cmd_start() {
 }
 
 cmd_stop() {
+  refuse_if_root stop
   # The whole stop runs under the intent lock (hostile review 2026-10-03):
   # it serializes this intent clear + privileged stop with monitor_heal's
   # recheck + start window, so any heal launch either completed before this
@@ -1425,15 +1536,34 @@ stop_unlocked() {
   fi
   # Preferred path: the root-owned helper kills the exact recorded PID.
   if [ -x "$HELPER_BIN" ]; then
-    if "$SUDO_BIN" -n "$HELPER_BIN" stop; then
-      return 0
-    fi
+    # A helper operation already in progress (start/stop from another
+    # terminal, the menu bar app, or a monitor heal) holds the helper
+    # lock for up to ~30s: wait it out (bounded) and then stop, instead
+    # of failing 'restart' on the spot. A stale/dead lock is not waited
+    # on; it is classified below with exact manual recovery steps.
+    local lock_tries=0 holder="" budget
+    budget="$(helper_lock_retry_budget)"
+    while :; do
+      if try_helper_stop_n; then
+        if [ -n "$HELPER_STOP_OUT" ]; then printf '%s\n' "$HELPER_STOP_OUT"; fi
+        return 0
+      fi
+      holder="$(helper_lock_holder "$HELPER_STOP_OUT")"
+      if [ -n "$holder" ] && [ "$lock_tries" -lt "$budget" ] \
+          && kill -0 "$holder" 2>/dev/null; then
+        if [ "$lock_tries" -eq 0 ]; then
+          echo "Waiting for the helper operation (pid $holder) to finish..." >&2
+        fi
+        lock_tries=$((lock_tries + 1))
+        sleep 0.5
+        continue
+      fi
+      break
+    done
     # NEVER pattern-kill when a pidfile exists: the exact-PID guarantee is the
     # point of the helper, and a broad pkill can signal another user's (or a
     # stale) openconnect. Surface the failure instead.
-    echo "Warning: '$HELPER_BIN stop' failed (missing/stale/corrupt pidfile," >&2
-    echo "         or sudoers rule?). NOT pattern-killing — fix the helper:" >&2
-    echo "           auckland-vpn setup-sudo" >&2
+    print_helper_stop_failure "$HELPER_STOP_OUT"
     return 1
   fi
   # Fallback ONLY while no helper is installed at all: kill by pattern. The
@@ -1473,6 +1603,7 @@ stop_legacy_fallback() {
 # wait_until_vpn_gone), then start. cmd_start's already-running guard is the
 # actual guarantee that a survivor cannot race a second tunnel.
 cmd_restart() {
+  refuse_if_root restart
   cmd_stop
   wait_until_vpn_gone
   cmd_start
@@ -2534,6 +2665,9 @@ Examples:
   auckland-vpn start
   auckland-vpn status
   auckland-vpn stop
+
+Run start/stop/restart as your normal user, not with sudo: the privileged
+helper performs the root step itself and rejects a root caller.
 
 Running 'auckland-vpn' with no arguments (or an unknown one) shows this help
 and exits 2 — it never touches the network.

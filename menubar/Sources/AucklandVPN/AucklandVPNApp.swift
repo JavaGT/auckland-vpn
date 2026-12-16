@@ -41,6 +41,10 @@ struct AucklandVPNApp: App {
             symbolName = "checkmark.shield.fill"
             paletteColors = [.systemGreen]
             isTemplate = false
+        case .failedAuthentication:
+            symbolName = "exclamationmark.shield.fill"
+            paletteColors = [.systemRed]
+            isTemplate = false
         case .connecting:
             symbolName = "shield.lefthalf.filled"
             paletteColors = [.systemOrange]

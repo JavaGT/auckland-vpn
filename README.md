@@ -250,7 +250,13 @@ inspect it, but pinning is not used.
   other settings at install time, and it uses its own root-owned **copy** of
   the vpnc-script (`/private/etc/auckland-vpn/vpnc-script`) that setup-sudo
   stages from Homebrew — so an old helper keeps writing to old locations and
-  running an old vpnc-script until regenerated.
+  running an old vpnc-script until regenerated. `start` and `doctor` detect
+  a stale helper (baked paths no longer match the wrapper) and say so
+  instead of launching into a log the wrapper never reads; re-running
+  `setup-sudo` preserves the pidfile record of a still-live tunnel.
+  A same-server client started outside the wrapper (no pidfile record)
+  cannot be helper-stopped: `stop` names its pid and the manual
+  `sudo kill <pid>` action rather than claiming success.
 - `auckland-vpn update` downloads the latest script from GitHub, checks its
   Bash syntax, then replaces the installed copy. Re-run `setup-sudo` after
   updating so the privileged helper picks up the current settings.

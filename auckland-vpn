@@ -659,6 +659,7 @@ generate_helper() {
   printf 'CALLER_UID=%q\n' "$(/usr/bin/id -u)"
   printf 'CALLER_GID=%q\n' "$(/usr/bin/id -g)"
   printf 'OC_HAS_PID_FILE=%q\n' "$pid_support"
+  printf 'HELPER_GENERATION=%q\n' "2"
   cat <<'BODY'
 set -euo pipefail
 
@@ -1114,7 +1115,7 @@ cmd_start() {
     reap=$((reap + 1))
   done
   OC_PID=""
-  echo "VPN started (pid $(/bin/cat "$PID_FILE")). Log: $LOG_FILE"
+  echo "VPN started (pid $(/bin/cat "$PID_FILE"), helper generation $HELPER_GENERATION). Log: $LOG_FILE"
 }
 
 cmd_stop() {
@@ -1784,13 +1785,14 @@ read_token_secret() {
 # tunnel comes up while everything reports Connecting... forever.
 # Textual %q comparison only — never execute/source the installed helper.
 helper_is_stale() {
-  local baked want_log want_pid want_lock want_vpnc want_child
+  local baked want_log want_pid want_lock want_vpnc want_child want_gen
   baked="$(cat "$HELPER_BIN" 2>/dev/null)" || return 0
   want_log="$(printf 'LOG_FILE=%q' "$LOG_FILE")"
   want_pid="$(printf 'PID_FILE=%q' "$PID_FILE")"
   want_lock="$(printf 'OP_LOCK=%q' "$HELPER_DIR/operation.lock")"
   want_vpnc="$(printf 'VPNC_SCRIPT=%q' "$STAGED_VPNC_SCRIPT")"
   want_child="$(printf 'CHILD_PID_FILE=%q' "$HELPER_DIR/openconnect-child.pid")"
+  want_gen="$(printf 'HELPER_GENERATION=%q' "2")"
   case "$baked" in
     *"$want_log"*) : ;;
     *) return 0 ;;
@@ -1809,6 +1811,13 @@ helper_is_stale() {
   esac
   case "$baked" in
     *"$want_child"*) : ;;
+    *) return 0 ;;
+  esac
+  # Generation marker catches helper BODY changes (e.g. the output-reader
+  # token cap) that baked paths alone cannot signal: without it an
+  # upgraded wrapper would silently drive a pre-fix helper.
+  case "$baked" in
+    *"$want_gen"*) : ;;
     *) return 0 ;;
   esac
   return 1

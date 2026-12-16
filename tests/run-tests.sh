@@ -480,6 +480,7 @@ test_helper_two_record_stdin_and_token_file() {
   status=$?
   [ "$status" -ne 0 ] || fail 'mismatched SUDO_UID was accepted'
   assert_contains "$output" 'does not match the installed caller'
+  assert_contains "$output" 'without sudo'
 
   output="$(printf '%s\n%s\n' 'correct horse battery staple' 'TESTTOTSECRET' \
     | env -i PATH=/usr/bin:/bin \
@@ -1421,6 +1422,158 @@ test_stop_creates_state_dir_before_lock() {
   assert_contains "$out" 'Not connected.'
 }
 
+# Reported failure: 'restart' died on the spot when another helper
+# operation held the operation lock ('try again shortly'), then blamed
+# the pidfile/sudoers and sent the user to setup-sudo. A merely
+# in-progress operation must be waited out (bounded), then stopped.
+test_stop_waits_for_transient_helper_lock() {
+  local box out status holder calls
+  box="$(new_sandbox stop-lock-wait)"
+  make_openconnect_stub "$box/bin/openconnect"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+  sleep 30 >/dev/null 2>&1 &
+  holder=$!
+  cat >"$box/bin/sudo" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$box/SUDO_CALLS"
+calls=\$(wc -l <"$box/SUDO_CALLS" | tr -d ' ')
+if [ "\$calls" -eq 1 ]; then
+  echo "auckland-vpn helper: error: another start/stop operation is in progress (pid $holder); try again shortly." >&2
+  exit 1
+fi
+echo "Disconnected."
+STUB
+  chmod +x "$box/bin/sudo"
+  printf '%s\n' '99999999' >"$PID_FILE"
+  # shellcheck disable=SC2034  # read by the sourced CLI at call time
+  HELPER_LOCK_RETRIES=5
+  out="$(cmd_stop 2>&1)"
+  status=$?
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [ "$status" -eq 0 ] || fail "stop did not wait out the transient helper lock: $out"
+  assert_contains "$out" 'Waiting for the helper operation'
+  assert_contains "$out" 'Disconnected.'
+  calls="$(wc -l <"$box/SUDO_CALLS" | tr -d ' ')"
+  [ "$calls" = '2' ] || fail "expected 2 helper stop attempts, got $calls"
+}
+
+# A stale lock naming a DEAD holder is never waited on or reclaimed by the
+# wrapper: stop fails fast, preserves the marker, and prints the exact
+# ps-check + manual removal recovery instead of the setup-sudo dead end
+# (setup-sudo does not clear the lock).
+test_stop_stale_lock_error_gives_recovery() {
+  local box out status dead_pid calls
+  box="$(new_sandbox stop-stale-lock)"
+  make_openconnect_stub "$box/bin/openconnect"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+  true & dead_pid=$!
+  wait "$dead_pid" 2>/dev/null || true
+  cat >"$box/bin/sudo" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$box/SUDO_CALLS"
+echo "auckland-vpn helper: error: operation lock at $HELPER_DIR/operation.lock names dead pid $dead_pid; verify no helper operation is running, then inspect and remove the lock manually as root." >&2
+exit 1
+STUB
+  chmod +x "$box/bin/sudo"
+  mkdir "$HELPER_DIR/operation.lock"
+  printf '%s\n' "$dead_pid" >"$HELPER_DIR/operation.lock/pid"
+  printf '%s\n' '99999999' >"$PID_FILE"
+  out="$(cmd_stop 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'stop reported success despite a stale helper lock'
+  assert_contains "$out" "ps -p $dead_pid"
+  assert_contains "$out" 'sudo rm -rf'
+  assert_contains "$out" "$HELPER_DIR/operation.lock"
+  assert_contains "$out" 'does not clear this lock'
+  assert_not_contains "$out" 'missing/stale/corrupt pidfile'
+  calls="$(wc -l <"$box/SUDO_CALLS" | tr -d ' ')"
+  [ "$calls" = '1' ] || fail "stale lock was retried $calls times, expected exactly 1 attempt"
+  [ "$(cat "$HELPER_DIR/operation.lock/pid")" = "$dead_pid" ] \
+    || fail 'stale-lock refusal modified the existing marker'
+}
+
+# Twin of the stop wait: 'start' racing an in-progress helper operation
+# waits it out, then launches exactly once via the real helper.
+test_start_waits_for_transient_helper_lock() {
+  local box out status holder calls
+  box="$(new_sandbox start-lock-wait)"
+  make_openconnect_stub "$box/bin/openconnect"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+  sleep 30 >/dev/null 2>&1 &
+  holder=$!
+  cat >"$box/bin/sudo" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$box/SUDO_CALLS"
+calls=\$(wc -l <"$box/SUDO_CALLS" | tr -d ' ')
+if [ "\$calls" -eq 1 ]; then
+  echo "auckland-vpn helper: error: another start/stop operation is in progress (pid $holder); try again shortly." >&2
+  exit 1
+fi
+export SUDO_UID="\$(id -u)" SUDO_GID="\$(id -g)"
+if [ "\${1:-}" = "-n" ]; then shift; fi
+exec "\$@"
+STUB
+  chmod +x "$box/bin/sudo"
+  # shellcheck disable=SC2034  # read by the sourced CLI at call time
+  HELPER_LOCK_RETRIES=5
+  out="$(cmd_start 2>&1)"
+  status=$?
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [ "$status" -eq 0 ] || fail "start did not wait out the transient helper lock: $out"
+  assert_contains "$out" 'Waiting for the helper operation'
+  assert_contains "$out" 'Tunnel IP: 10.20.30.40'
+  calls="$(wc -l <"$box/SUDO_CALLS" | tr -d ' ')"
+  [ "$calls" = '2' ] || fail "expected 2 helper start attempts, got $calls"
+  env -i PATH=/usr/bin:/bin SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" \
+    "$HELPER_BIN" stop >/dev/null 2>&1 || true
+}
+
+# Reported failure, third command: 'sudo auckland-vpn restart' ran the
+# whole wrapper as root, so the helper rejected its (0:0) caller and the
+# wrapper misreported a broken install. Root-run start/stop must refuse
+# immediately, before any sudo/helper invocation, with the actual fix.
+test_start_stop_refuse_when_run_as_root() {
+  local box out status
+  box="$(new_sandbox root-run-refusal)"
+  make_openconnect_stub "$box/bin/openconnect"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  cat >"$box/bin/id" <<'STUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-u" ]; then echo 0; exit 0; fi
+exec /usr/bin/id "$@"
+STUB
+  cat >"$box/bin/sudo" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >"$box/SUDO_CALLED"
+exit 0
+STUB
+  chmod +x "$box/bin/id" "$box/bin/sudo"
+  export PATH="$box/bin:$PATH"
+  out="$(cmd_stop 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'root-run stop was not refused'
+  assert_contains "$out" 'not with sudo'
+  assert_contains "$out" 'without sudo'
+  out="$(cmd_start 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'root-run start was not refused'
+  assert_contains "$out" 'not with sudo'
+  out="$(cmd_restart 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'root-run restart was not refused'
+  assert_contains "$out" "run 'auckland-vpn restart' as your normal user"
+  [ ! -e "$box/SUDO_CALLED" ] || fail 'root-run start/stop invoked sudo/the helper'
+}
+
 # Automatic stale-lock removal has a two-reclaimer race: a contender can
 # delete a live replacement lock after both observed the old dead PID. Fail
 # closed and preserve the marker so recovery is deliberate and reviewable.
@@ -1760,6 +1913,10 @@ tests=(
   test_stop_cancels_inflight_heal
   test_stop_serializes_with_heal_launch
   test_stop_creates_state_dir_before_lock
+  test_stop_waits_for_transient_helper_lock
+  test_stop_stale_lock_error_gives_recovery
+  test_start_waits_for_transient_helper_lock
+  test_start_stop_refuse_when_run_as_root
   test_intent_lock_stale_marker_is_preserved
   test_monitor_circuit_half_open
   test_monitor_network_deferral_preserves_budget

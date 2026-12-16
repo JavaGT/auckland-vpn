@@ -1984,9 +1984,12 @@ test_start_auth_loop_is_bounded_and_rolled_back() {
   [ $((SECONDS - started)) -lt 25 ] || fail 'auth-loop start was not bounded in time'
   gens="$(grep -ci 'Generating OATH TOTP token code' "$LOG_FILE" 2>/dev/null || true)"
   case "$gens" in ''|*[!0-9]*) gens=0 ;; esac
-  [ "$gens" -lt 50 ] || fail "auth loop not bounded in log: $gens token generations"
+  # Hard bound: the helper output reader kills the launcher on the
+  # third token generation, so only a handful of generations can ever
+  # be logged (polling alone overshot into the hundreds at loop speed).
+  [ "$gens" -lt 20 ] || fail "auth loop not bounded in log: $gens token generations"
   loops="$(wc -l <"$box/bin/stub.loopcount" | tr -d ' ')"
-  [ "$loops" -lt 100 ] || fail "auth loop not bounded in stub: $loops iterations"
+  [ "$loops" -lt 20 ] || fail "auth loop not bounded in stub: $loops iterations"
   [ ! -e "$HELPER_DIR/operation.lock" ] || fail 'auth-loop start left the operation lock behind'
   [ -z "$(ls "$HELPER_DIR" | grep '^token\.' || true)" ] || fail 'auth-loop start left a token temp file behind'
   if pgrep -f "$box/bin/openconnect" >/dev/null 2>&1; then
@@ -2117,6 +2120,81 @@ test_cmd_secret_rejects_non_base32() {
   assert_contains "$out" 'does not look like base32'
 }
 
+# Paste formatting: enrolment secrets are commonly displayed grouped
+# with spaces/hyphens. Entry must strip separators and store the
+# canonical base32 form (a hyphenated paste previously died as
+# "not base32"; spaced+tabbed+lowercase must normalise fully).
+test_cmd_secret_strips_grouping_separators() {
+  local box out recorded
+  box="$(new_sandbox secret-separators)"
+  source_cli "$box"
+  ensure_config_dir
+  VPN_USER="alice"
+  cat >"$box/bin/security" <<STUB
+#!/usr/bin/env bash
+cat >"$box/security.stdin"
+exit 0
+STUB
+  chmod +x "$box/bin/security"
+  export PATH="$box/bin:$PATH"
+  out="$(printf 'jbsw-y3dp ehpk\t3pxp\n' | cmd_secret 2>&1)" \
+    || fail "grouped secret paste was rejected: $out"
+  recorded="$(cat "$box/security.stdin" 2>/dev/null || true)"
+  assert_contains "$recorded" '-w "base32:JBSWY3DPEHPK3PXP"'
+}
+
+# Wrapped multi-line paste on a real tty: lines accumulate until a
+# blank line. A single read would keep line 1 only and leak the rest
+# into the password prompt (truncated secret + wrong password).
+test_cmd_secret_multiline_paste_on_tty() {
+  local box recorded
+  box="$(new_sandbox secret-multiline-pty)"
+  source_cli "$box"
+  cat >"$box/bin/security" <<STUB
+#!/usr/bin/env bash
+cat >"$box/security.stdin"
+exit 0
+STUB
+  chmod +x "$box/bin/security"
+  export PATH="$box/bin:$PATH"
+  cat >"$box/driver.sh" <<'EOS'
+#!/usr/bin/env bash
+source "$CLI"
+VPN_USER="alice" cmd_secret
+EOS
+  chmod +x "$box/driver.sh"
+  { sleep 1; printf 'JBSWY3DP\n'; sleep 0.3; printf 'EHPK3PXP\n'; sleep 0.3; printf '\n'; sleep 0.3; printf 'n\n'; sleep 0.5; } \
+    | CLI="$CLI" script -q /dev/null bash "$box/driver.sh" >"$box/pty.out" 2>&1 || true
+  recorded="$(cat "$box/security.stdin" 2>/dev/null || true)"
+  assert_contains "$recorded" '-w "base32:JBSWY3DPEHPK3PXP"'
+}
+
+# Read path defence in depth: legacy/hand-edited stored entries with
+# grouping hyphens must reach openconnect canonicalised; otpauth URIs
+# keep their structure.
+test_read_token_secret_strips_hyphens() {
+  local box got
+  box="$(new_sandbox totp-read-hyphens)"
+  source_cli "$box"
+  ensure_config_dir
+  VPN_USER="alice"
+  cat >"$box/bin/security" <<'STUB'
+#!/usr/bin/env bash
+exit 44
+STUB
+  chmod +x "$box/bin/security"
+  export PATH="$box/bin:$PATH"
+  printf 'base32:FILE-FALL-BACK\n' >"$SECRET_FILE"
+  got="$(read_token_secret)"
+  [ "$got" = 'base32:FILEFALLBACK' ] || fail "base32 hyphens not stripped: '$got'"
+  printf 'PLAIN-HYPHEN-SECRET\n' >"$SECRET_FILE"
+  got="$(read_token_secret)"
+  [ "$got" = 'PLAINHYPHENSECRET' ] || fail "plain hyphens not stripped: '$got'"
+  printf 'otpauth://totp/Issuer:alice?secret=JBSWY3DP&digits=6\n' >"$SECRET_FILE"
+  got="$(read_token_secret)"
+  [ "$got" = 'otpauth://totp/Issuer:alice?secret=JBSWY3DP&digits=6' ] || fail "otpauth URI mangled: '$got'"
+}
+
 test_totp_secret_prefers_keychain_with_file_fallback() {
   local box got
   box="$(new_sandbox totp-keychain)"
@@ -2205,6 +2283,9 @@ tests=(
   test_doctor_keychain_unreadable_is_fix
   test_status_and_diagnose_report_auth_loop
   test_cmd_secret_rejects_non_base32
+  test_cmd_secret_strips_grouping_separators
+  test_cmd_secret_multiline_paste_on_tty
+  test_read_token_secret_strips_hyphens
 )
 
 # Usage: tests/run-tests.sh [substring ...]

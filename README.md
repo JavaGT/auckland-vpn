@@ -348,11 +348,11 @@ the monitor is running and its last recorded state.
   `auckland-vpn restart` doing a fresh login rather than resuming.
 - **Auth-loop bound:** if the gateway rejects the password/token,
   OpenConnect re-challenges internally instead of exiting. `start` therefore
-  supervises the launch (20s connect deadline, abort after a few repeated
-  token challenges, rollback of the failed attempt), and `status` reports
-  `Failed: authentication loop` rather than `Connecting...` forever. Repeated
-  failed starts can still lock the account at the gateway — fix the
-  stored credentials (check with `doctor`/`diagnose`) instead of retrying.
+  supervises the launch (20s connect deadline, hard cap of two token attempts
+  enforced by the helper's output reader, rollback of the failed attempt), and
+  `status` reports `Failed: authentication loop` rather than `Connecting...`
+  forever. Repeated failed starts can still lock the account at the gateway —
+  fix the stored credentials (check with `doctor`/`diagnose`) instead of retrying.
 
 ## Testing
 

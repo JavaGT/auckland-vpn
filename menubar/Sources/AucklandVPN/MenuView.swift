@@ -99,6 +99,7 @@ struct MenuView: View {
     private var statusColor: Color {
         switch controller.status {
         case .connected: return .green
+        case .failedAuthentication: return .red
         case .connecting: return .orange
         case .disconnected: return .gray
         }

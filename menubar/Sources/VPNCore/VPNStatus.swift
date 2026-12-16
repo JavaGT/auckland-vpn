@@ -3,10 +3,12 @@ import Foundation
 /// Connection state, parsed from `auckland-vpn status` output. The backbone
 /// script prints exactly one of:
 ///   "Not connected." (+ optional "Last attempt failed: ...")
+///   "Failed: authentication loop (pid 123, repeated token challenges, no tunnel) — run: auckland-vpn stop"
 ///   "Connecting... (pid 123)"
 ///   "Connected as user (pid 123)." / "Connected as user (pid 123, IP 1.2.3.4)."
 public enum VPNStatus: Sendable, Equatable {
     case disconnected(lastError: String?)
+    case failedAuthentication(pid: Int)
     case connecting(pid: Int)
     case connected(user: String, pid: Int, ip: String?)
 
@@ -23,6 +25,7 @@ public enum VPNStatus: Sendable, Equatable {
     public var title: String {
         switch self {
         case .disconnected: return "Not connected"
+        case .failedAuthentication: return "Failed (auth loop)"
         case .connecting: return "Connecting…"
         case .connected: return "Connected"
         }
@@ -32,6 +35,8 @@ public enum VPNStatus: Sendable, Equatable {
         switch self {
         case .disconnected(let lastError):
             return lastError
+        case .failedAuthentication(let pid):
+            return "pid \(pid) · repeated token challenges — check password/TOTP secret"
         case .connecting(let pid):
             return "pid \(pid)"
         case .connected(let user, let pid, let ip):
@@ -54,6 +59,11 @@ public enum VPNStatus: Sendable, Equatable {
                 }
             }
             return .disconnected(lastError: lastError?.isEmpty == true ? nil : lastError)
+        }
+        if let match = firstMatch(pattern: #"Failed: authentication loop \(pid (\d+),"#, in: text),
+           let pid = Int(match)
+        {
+            return .failedAuthentication(pid: pid)
         }
         if let match = firstMatch(pattern: #"Connecting\.\.\. \(pid (\d+)\)"#, in: text),
            let pid = Int(match)

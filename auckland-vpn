@@ -356,6 +356,32 @@ attempt_log() {
 # while status/verify reported Connecting.../failed forever.
 CONNECTED_MARKER_RE='connected as|configured as|continuing in background|established (dtls|tls)'
 
+# Count TOTP generations in captured attempt text (callers pass the
+# already-captured attempt, SIGPIPE-safe like the marker greps). A healthy
+# connect generates exactly one code; on a rejected password/token the
+# Fortinet re-challenge loops inside openconnect (regenerating and
+# re-POSTing indefinitely), so a handful of generations with no tunnel
+# is an auth loop, not a slow connect. (2026-12-16 incident: one start
+# issued 26,975 logincheck POSTs in ~3 minutes before a manual kill.)
+attempt_token_generations() {
+  local n
+  n="$(grep -ci 'Generating OATH TOTP token code' <<<"$1" || true)"
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  printf '%s\n' "$n"
+}
+
+# Keychain presence and readability are different facts: a headless SSH
+# session can see that an item exists while 'security -w' retrieval fails
+# (exit 36, "User interaction is not allowed") because the login Keychain
+# cannot prompt there. Doctor/start must not report such an entry as if
+# the secret had been successfully loaded.
+keychain_entry_exists() {
+  [ -n "${VPN_USER:-}" ] && security find-generic-password -a "$VPN_USER" -s "$1" >/dev/null 2>&1
+}
+keychain_secret_readable() {
+  [ -n "${VPN_USER:-}" ] && security find-generic-password -a "$VPN_USER" -s "$1" -w >/dev/null 2>&1
+}
+
 # Best-effort tunnel IPv4 from THIS attempt's log: prefer openconnect's
 # "Connected as A.B.C.D" / "Configured as A.B.C.D" line, else an inet
 # address logged next to a utun interface. Empty output when neither
@@ -380,25 +406,33 @@ tunnel_ip_from_log() {
   return 0
 }
 
-# The helper exiting 0 only proves launch began. Poll briefly (bounded ~15s)
-# for hard evidence — recorded pidfile plus a STRONG connected marker
+# The helper exiting 0 only proves launch began. Poll briefly (bounded
+# ~28s — longer than the helper's own 20s connect deadline, so a doomed
+# launch has already been killed and unlocked before rollback runs) for
+# hard evidence — recorded pidfile plus a STRONG connected marker
 # (CONNECTED_MARKER_RE) in THIS attempt's log only (a bare word like
 # 'tunnel' proves nothing) — printing progress so the pause doesn't feel hung.
 verify_tunnel_started() {
   local waited=0 attempt pid
   printf 'verifying'
-  while [ "$waited" -lt 30 ]; do
+  while [ "$waited" -lt 56 ]; do
     # SIGPIPE-safe: capture the attempt first, then grep the captured text.
     # A direct `attempt_log | grep -q` lets grep's early exit SIGPIPE the
     # awk writer, which under `pipefail` misreports a connected tunnel as
     # failed once the attempt exceeds the pipe buffer (~64KB).
     pid="$(valid_vpn_pid || true)"
-    if [ -n "$pid" ]; then
-      attempt="$(attempt_log)" || attempt=""
-      if grep -qiE "$CONNECTED_MARKER_RE" <<<"$attempt"; then
-        printf '\n'
-        return 0
-      fi
+    attempt="$(attempt_log)" || attempt=""
+    if [ -n "$pid" ] && grep -qiE "$CONNECTED_MARKER_RE" <<<"$attempt"; then
+      printf '\n'
+      return 0
+    fi
+    # Fail fast on an auth loop rather than polling a doomed attempt:
+    # repeated token generations with no tunnel means the server is
+    # rejecting the credentials, and every extra poll is another
+    # wasted login attempt against a possibly rate-limiting gateway.
+    if [ "$(attempt_token_generations "$attempt")" -ge 4 ]; then
+      printf '\n'
+      return 1
     fi
     sleep 0.5
     waited=$((waited + 1))
@@ -408,9 +442,48 @@ verify_tunnel_started() {
   return 1
 }
 
+# Best-effort rollback of a failed start: a launch that never verified
+# must not leave a looping openconnect behind (the helper now bounds its
+# own launch, but a killed wrapper, a stale installed helper, or a
+# monitor-era orphan can still strand one). The helper stop is
+# exact-PID/identity-verified — never pattern-kill from here; any
+# survivor is reported with its exact manual kill command.
+rollback_failed_start() {
+  local pid holder="" tries=0 budget launch_pid="${START_LAUNCH_PID:-}"
+  pid="$(running_vpn_pid || true)"
+  [ -n "$pid" ] || return 0
+  # Only roll back the process THIS start launched. A tunnel another
+  # terminal started successfully in the meantime (its pid differs and
+  # our launcher pid is still alive) is not ours to stop. The daemonised
+  # case is the one legitimate difference: our launcher parent exits
+  # after forking, leaving the pidfile daemon pid as the survivor.
+  if [ -n "$launch_pid" ] && [ "$pid" != "$launch_pid" ]; then
+    if kill -0 "$launch_pid" 2>/dev/null || [ "$pid" != "$(valid_vpn_pid || true)" ]; then
+      return 0
+    fi
+  fi
+  budget="$(helper_lock_retry_budget)"
+  while [ "$tries" -lt "$budget" ]; do
+    if try_helper_stop_n; then break; fi
+    holder="$(helper_lock_holder "${HELPER_STOP_OUT:-}")"
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+      tries=$((tries + 1))
+      sleep 0.5
+      continue
+    fi
+    break
+  done
+  pid="$(running_vpn_pid || true)"
+  if [ -n "$pid" ]; then
+    echo "Warning: openconnect (pid $pid) is still running after rollback; stop it manually: sudo kill $pid" >&2
+  fi
+  return 0
+}
+
 # Distinct, actionable failure report: show the log tail inline and point at
 # the full log — but never dress a log-write problem up as "Connection failed".
 report_start_failure() {
+  rollback_failed_start || true
   if [ -s "$LOG_FILE" ]; then
     echo "--- last 15 log lines ($LOG_FILE) ---"
     tail -n 15 "$LOG_FILE" 2>/dev/null || true
@@ -565,7 +638,10 @@ generate_helper() {
   printf '%s\n' '# owned by CALLER_UID:CALLER_GID mode 600 and appended via fd 3 — never'
   printf '%s\n' '# chowned/recreated at runtime; the pidfile is PRE-CREATED root-owned'
   printf '%s\n' '# 644 by setup-sudo and KEPT across stops (openconnect truncates an'
-  printf '%s\n' '# existing --pid-file; readers tolerate it empty/stale); the TOTP token'
+  printf '%s\n' '# existing --pid-file; readers tolerate it empty/stale); a root-owned'
+  printf '%s\n' '# child-pid record beside it names the FOREGROUND launcher of an'
+  printf '%s\n' '# in-flight start (pidfile is empty until connect succeeds), so stop'
+  printf '%s\n' '# can still reach that exact process after a crashed helper; the TOTP token'
   printf '%s\n' '# file is a root-owned mktemp (mode 600 via umask) removed by the EXIT'
   printf '%s\n' '# trap. The helper opens no user-owned path: credentials arrive on'
   printf '%s\n' '# stdin as two records.'
@@ -577,6 +653,7 @@ generate_helper() {
   printf 'VPN_USER=%q\n' "$VPN_USER"
   printf 'LOG_FILE=%q\n' "$LOG_FILE"
   printf 'PID_FILE=%q\n' "$PID_FILE"
+  printf 'CHILD_PID_FILE=%q\n' "$HELPER_DIR/openconnect-child.pid"
   printf 'OP_LOCK=%q\n' "$HELPER_DIR/operation.lock"
   printf 'TOKEN_DIR=%q\n' "$HELPER_DIR"
   printf 'CALLER_UID=%q\n' "$(/usr/bin/id -u)"
@@ -597,6 +674,8 @@ umask 077
 
 TOKEN_FILE=""
 LOCK_HELD=""
+OC_PID=""
+OC_LSTART=""
 
 # Remove our temp token file and our operation lock. Runs ONLY via the EXIT
 # trap: signals map to conventional exit codes (see traps below) whose EXIT
@@ -606,6 +685,7 @@ LOCK_HELD=""
 # lock we acquired ourselves; marker-file + rmdir (never rm -rf) so any
 # unexpected extra contents become a loud failure, not swallowed debris.
 cleanup() {
+  kill_supervised_child || true
   if [ -n "$TOKEN_FILE" ]; then /bin/rm -f "$TOKEN_FILE"; fi
   if [ -n "$LOCK_HELD" ] \
       && [ "$(/bin/cat "$OP_LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
@@ -620,6 +700,71 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 die() { echo "auckland-vpn helper: error: $*" >&2; exit 1; }
+
+# Terminate the foreground openconnect launcher THIS helper started, if
+# it has not daemonised yet. Identity is pinned three ways (direct
+# child, start time, cmdline) and rechecked immediately before every
+# signal. SIGKILL is a last resort against this still-unreaped direct
+# child only: an unreaped child's pid cannot be recycled, unlike the
+# recorded-pid path in cmd_stop, which therefore never escalates.
+kill_supervised_child() {
+  local pid="$OC_PID" ppid lstart cmdline state tries=0
+  [ -n "$pid" ] || return 0
+  ppid="$(/bin/ps -p "$pid" -o ppid= 2>/dev/null || true)"
+  ppid="${ppid//[[:space:]]/}"
+  [ "$ppid" = "$$" ] || return 0
+  lstart="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null || true)"
+  { [ -n "$OC_LSTART" ] && [ "$lstart" = "$OC_LSTART" ]; } || return 0
+  cmdline="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$cmdline" in
+    *openconnect*"$SERVER"*) ;;
+    *) return 0 ;;
+  esac
+  kill -TERM "$pid" 2>/dev/null || true
+  while [ "$tries" -lt 20 ]; do
+    state="$(/bin/ps -p "$pid" -o stat= 2>/dev/null || true)"
+    case "$state" in ''|*Z*) break ;; esac
+    /bin/sleep 0.2
+    tries=$((tries + 1))
+  done
+  state="$(/bin/ps -p "$pid" -o stat= 2>/dev/null || true)"
+  case "$state" in
+    ''|*Z*) ;;
+    *)
+      ppid="$(/bin/ps -p "$pid" -o ppid= 2>/dev/null || true)"
+      ppid="${ppid//[[:space:]]/}"
+      lstart="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null || true)"
+      if [ "$ppid" = "$$" ] && [ "$lstart" = "$OC_LSTART" ]; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+      ;;
+  esac
+  wait "$pid" 2>/dev/null || true
+  OC_PID=""
+  return 0
+}
+
+# Print the recorded foreground-launcher pid iff it is verifiably still
+# OUR openconnect (pid + start time + cmdline all match the record the
+# launching helper wrote). Empty otherwise; signals nothing. The record
+# is 'pid|lstart' under HELPER_DIR (root-owned in production); a symlink
+# or malformed record is ignored, never followed.
+verified_child_record_pid() {
+  local rec pid lstart now cmdline
+  { [ -f "$CHILD_PID_FILE" ] && [ ! -L "$CHILD_PID_FILE" ]; } || return 0
+  rec="$(/bin/cat "$CHILD_PID_FILE" 2>/dev/null || true)"
+  pid="${rec%%|*}"
+  lstart="${rec#*|}"
+  case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$lstart" != "$rec" ] || return 0
+  now="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null || true)"
+  { [ -n "$now" ] && [ "$now" = "$lstart" ]; } || return 0
+  cmdline="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$cmdline" in
+    *openconnect*"$SERVER"*) printf '%s\n' "$pid" ;;
+  esac
+  return 0
+}
 
 usage() {
   echo "usage: $(/usr/bin/basename "$0") start|stop" >&2
@@ -792,9 +937,21 @@ cmd_start() {
       esac
       ;;
   esac
+  # Same refusal via the foreground-launcher record: a previous helper
+  # that died mid-start can leave a live openconnect with an empty
+  # pidfile (it only writes the pidfile after connecting) — truncating
+  # past it would stack a second client beside it.
+  existing_pid="$(verified_child_record_pid || true)"
+  if [ -n "$existing_pid" ]; then
+    die "already connected/starting (pid $existing_pid); use restart to replace it."
+  fi
   # Truncate so the wait below can only observe THIS attempt's pid: a
   # leftover record from a previous run must not read as fresh success.
   : >"$PID_FILE"
+  if [ -L "$CHILD_PID_FILE" ]; then
+    die "child pid record is a symlink; remove it manually as root, then retry."
+  fi
+  : >"$CHILD_PID_FILE"
 
   # Credentials arrive on stdin as TWO newline-terminated records: VPN
   # password, then TOTP secret. Newline framing is safe because 'setup'
@@ -822,17 +979,30 @@ cmd_start() {
   printf '==== auckland-vpn start %s ====\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" >&3 \
     || die "cannot write log at $LOG_FILE"
 
+  # Token generations already in the log, so supervision below can spot
+  # THIS attempt re-challenging instead of connecting.
+  local initial_gens now_gens
+  initial_gens="$(/usr/bin/grep -ci 'Generating OATH TOTP token code' "$LOG_FILE" 2>/dev/null || true)"
+  case "$initial_gens" in ''|*[!0-9]*) initial_gens=0 ;; esac
+
   # Fixed arguments only — nothing here comes from the invoking user.
   # openconnect backgrounds itself after connecting (--background) and writes
   # the daemon PID to $PID_FILE (--pid-file), which 'stop' uses instead of
   # pattern-killing processes. umask 022 so a freshly created pidfile would
   # be world-readable (setup-sudo normally pre-creates it mode 644; this
   # covers a first creation too). Launched via env -i: explicit env only.
-  # --non-inter (audit P1): if the server rejects the software token or
-  # presents an unsupported auth form, FAIL instead of waiting on stdin this
-  # root, background process can never supply.
+  # --non-inter (audit P1) fails an unsupported auth form instead of
+  # waiting on stdin, but it does NOT bound Fortinet token re-challenges:
+  # openconnect treats each regenerated token as supplied input and
+  # loops internally, re-POSTing indefinitely (2026-12-16: 26,975
+  # logincheck POSTs in ~3 minutes, helper lock held throughout, stop
+  # refused). So the launch runs in the background UNDER SUPERVISION: a
+  # bounded 20s connect deadline, an early abort after a few repeated
+  # token challenges, and the child pid recorded immediately — the
+  # pidfile is empty until connect succeeds, which is exactly when a
+  # stop record is least needed.
   umask 022
-  if ! printf '%s\n' "$pass" | /usr/bin/env -i \
+  printf '%s\n' "$pass" | /usr/bin/env -i \
       PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root LANG=C \
       "$OC" \
       --protocol="$PROTO" \
@@ -845,48 +1015,109 @@ cmd_start() {
       --background \
       --pid-file="$PID_FILE" \
       --script="$VPNC_SCRIPT" \
-      "$SERVER" >&3 2>&1; then
-    die "openconnect failed to launch; see $LOG_FILE"
+      "$SERVER" >&3 2>&1 &
+  OC_PID=$!
+  OC_LSTART="$(/bin/ps -p "$OC_PID" -o lstart= 2>/dev/null || true)"
+  umask 077
+  if [ -n "$OC_LSTART" ]; then
+    printf '%s|%s\n' "$OC_PID" "$OC_LSTART" >"$CHILD_PID_FILE" || true
   fi
+  umask 022
 
-  # The daemon writes the pidfile once connected; give it up to ~30 seconds.
-  local waited=0
-  while [ ! -s "$PID_FILE" ]; do
-    [ "$waited" -ge 60 ] && die "no PID reported after 30s; see $LOG_FILE"
+  local waited=0 oc_status="" oc_state=""
+  while [ "$waited" -lt 40 ]; do
+    [ -s "$PID_FILE" ] && break
+    oc_state="$(/bin/ps -p "$OC_PID" -o stat= 2>/dev/null || true)"
+    case "$oc_state" in
+      ''|*Z*)
+        wait "$OC_PID" 2>/dev/null || oc_status="$?"
+        OC_PID=""
+        break
+        ;;
+    esac
+    now_gens="$(/usr/bin/grep -ci 'Generating OATH TOTP token code' "$LOG_FILE" 2>/dev/null || true)"
+    case "$now_gens" in ''|*[!0-9]*) now_gens="$initial_gens" ;; esac
+    if [ $((now_gens - initial_gens)) -ge 4 ]; then
+      kill_supervised_child || true
+      die "authentication rejected: repeated token challenges with no tunnel; stopped the looping openconnect — check the VPN password/TOTP secret (auckland-vpn diagnose)"
+    fi
     /bin/sleep 0.5
     waited=$((waited + 1))
   done
-  # PID not secret; the unprivileged wrapper reads it for status/guards.
-  # Owner and mode were fixed at install time (root:wheel 644) and openconnect
-  # only truncates/writes the existing file — nothing to normalize here, and
-  # root never chowns/chmods at runtime.
+  if [ ! -s "$PID_FILE" ]; then
+    if [ -z "$OC_PID" ]; then
+      die "openconnect exited without connecting (exit ${oc_status:-unknown}); see $LOG_FILE"
+    fi
+    kill_supervised_child || true
+    die "openconnect did not connect within 20s; stopped it so it cannot keep retrying authentication — see $LOG_FILE"
+  fi
+
+  # Connected: --background forked and wrote the pidfile. Reap the
+  # launcher parent (bounded — it exits right after forking) and drop
+  # supervision so EXIT cleanup can never signal anything but the child
+  # it directly started. The daemon pid itself lives in $PID_FILE, whose
+  # owner/mode were fixed at install time (root:wheel 644); openconnect
+  # only truncates/writes that existing file — nothing to normalize here,
+  # and root never chowns/chmods it at runtime.
+  local reap=0
+  while [ "$reap" -lt 4 ]; do
+    oc_state="$(/bin/ps -p "$OC_PID" -o stat= 2>/dev/null || true)"
+    case "$oc_state" in
+      ''|*Z*) wait "$OC_PID" 2>/dev/null || true; break ;;
+    esac
+    /bin/sleep 0.2
+    reap=$((reap + 1))
+  done
+  OC_PID=""
   echo "VPN started (pid $(/bin/cat "$PID_FILE")). Log: $LOG_FILE"
 }
 
 cmd_stop() {
   acquire_lock
   validate_pid_file
-  local pid lstart now waited=0 cmdline
-  pid="$(/bin/cat "$PID_FILE")"
+  local pid lstart now waited=0 cmdline raw_pid child_pid
+  raw_pid="$(/bin/cat "$PID_FILE" 2>/dev/null || true)"
+  pid="$raw_pid"
+  # Kill a recorded PID only if it still belongs to OUR openconnect
+  # (guards against PID reuse). Never pattern-kill other processes. A
+  # record naming anything else is a stale leftover from a finished run:
+  # fall through to the child record / clean "not connected" below —
+  # the pidfile is kept either way, the next start truncates it.
   case "$pid" in
-    '')
-      # The pidfile persists across stops; an empty record just means no VPN
-      # is running (e.g. after a failed start). Nothing to do — no sudo-side
-      # drama, nothing removed.
-      echo "No VPN is recorded as running (pidfile is empty); nothing to stop."
-      return 0
+    ''|*[!0-9]*) pid="" ;;
+    *)
+      cmdline="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+      if [[ "$cmdline" != *openconnect* || "$cmdline" != *"$SERVER"* ]]; then
+        pid=""
+      fi
       ;;
-    *[!0-9]*) die "corrupt pidfile $PID_FILE" ;;
   esac
-
-  # Kill the recorded PID only if it still belongs to OUR openconnect
-  # (guards against PID reuse). Never pattern-kill other processes. A record
-  # naming anything else is a stale leftover from a finished run: say so and
-  # stop cleanly — the pidfile is kept, the next start truncates it.
-  cmdline="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
-  if [[ "$cmdline" != *openconnect* || "$cmdline" != *"$SERVER"* ]]; then
-    echo "Not connected (recorded pid $pid is no longer our openconnect)."
-    return 0
+  # Foreground-launcher fallback: a start whose helper died before
+  # connecting leaves an EMPTY pidfile but a live launcher recorded in
+  # the child record (verified pid + start time + cmdline). That exact
+  # process — and only that process — is stoppable through the same
+  # identity-pinned kill below, instead of stranding it until a human
+  # runs a manual sudo kill.
+  if [ -z "$pid" ]; then
+    child_pid="$(verified_child_record_pid || true)"
+    if [ -n "$child_pid" ]; then
+      pid="$child_pid"
+    fi
+  fi
+  if [ -z "$pid" ]; then
+    case "$raw_pid" in
+      '')
+        # The pidfile persists across stops; an empty record just means
+        # no VPN is running (e.g. after a failed start). Nothing to do.
+        echo "No VPN is recorded as running (pidfile is empty); nothing to stop."
+        return 0
+        ;;
+      *[!0-9]*) die "corrupt pidfile $PID_FILE" ;;
+      *)
+        echo "Not connected (recorded pid $raw_pid is no longer our openconnect)."
+        return 0
+        ;;
+    esac
   fi
   # Pin the process identity across the WHOLE wait with its start time:
   # if the PID vanishes (reaped) or is REUSED mid-wait (lstart changes),
@@ -1222,6 +1453,8 @@ cmd_status() {
     else
       echo "Connected as $VPN_USER (pid $pid)."
     fi
+  elif [ "$(attempt_token_generations "$attempt")" -ge 4 ]; then
+    echo "Failed: authentication loop (pid $pid, repeated token challenges, no tunnel) — run: auckland-vpn stop"
   else
     echo "Connecting... (pid $pid)"
   fi
@@ -1265,18 +1498,71 @@ save_keychain_secret() { # save_keychain_secret <service> <account> <value> <err
 # Keychain is unavailable, e.g. headless SSH).
 cmd_secret() {
   ensure_config_dir
-  echo "Paste your TOTP secret."
-  echo "  - a base32 string like JBSWY3DPEHPK3PXP, or"
-  echo "  - a full otpauth://totp/... URI (if you decoded the enrolment QR)"
-  printf "> "
-  read -r RAW
-  RAW="$(echo "$RAW" | tr -d '[:space:]')"
-  [ -z "$RAW" ] && die "no secret entered; aborted."
-  if [[ "$RAW" == otpauth://* ]]; then
-    SECRET="$RAW"
-  else
-    SECRET="base32:${RAW#base32:}"
-  fi
+  local attempts=0 body="" reply="" entered="" unpadded=""
+  while :; do
+    echo "Paste your TOTP secret."
+    echo "  - a base32 string like JBSWY3DPEHPK3PXP, or"
+    echo "  - a full otpauth://totp/... URI (if you decoded the enrolment QR)"
+    echo "This must be the FortiToken/VPN enrolment secret — a web-login authenticator seed will be rejected by the VPN gateway."
+    printf "> "
+    read -r RAW || true
+    RAW="$(printf '%s' "$RAW" | tr -d '[:space:]')"
+    [ -z "$RAW" ] && die "no secret entered; aborted."
+    if [[ "$RAW" == otpauth://* ]]; then
+      SECRET="$RAW"
+      body=""
+    else
+      body="$(printf '%s' "${RAW#base32:}" | tr '[:lower:]' '[:upper:]')"
+      case "$body" in
+        ''|*[!A-Z2-7=]*)
+          die "TOTP secret does not look like base32 (A-Z, 2-7) — re-run setup and paste the exact enrolment secret"
+          ;;
+      esac
+      unpadded="${body%%=*}"
+      if [ "${#unpadded}" -lt 16 ]; then
+        die "TOTP secret is too short (${#unpadded} chars) — re-run setup and paste the full enrolment secret"
+      fi
+      SECRET="base32:$body"
+    fi
+    # Optional interactive verification (tty only, so scripted/test
+    # feeds are unaffected): a mistyped-but-well-formed secret passes
+    # every format check yet is rejected by the gateway, so offer to
+    # compare a generated code against the authenticator before saving.
+    if [ -t 0 ] && [ -n "$body" ] && command -v python3 >/dev/null 2>&1; then
+      printf 'Optional check: enter the current 6-digit code from your authenticator to verify this secret [y/N] '
+      read -r reply || reply=""
+      case "$reply" in
+        y|Y)
+          printf 'Code: '
+          read -r entered || entered=""
+          if TOTP_CHECK_BODY="$body" TOTP_ENTERED="$entered" python3 -c '
+import base64, hashlib, hmac, os, struct, time
+b = os.environ["TOTP_CHECK_BODY"]
+e = os.environ.get("TOTP_ENTERED", "")
+k = base64.b32decode(b + "=" * (-len(b) % 8))
+def code(n):
+    d = hmac.new(k, struct.pack(">Q", n), hashlib.sha1).digest()
+    o = d[-1] & 15
+    return "%06d" % ((struct.unpack(">I", d[o:o+4])[0] & 0x7fffffff) % 1000000)
+now = int(time.time()) // 30
+raise SystemExit(0 if e in (code(now), code(now - 1)) else 1)
+' 2>/dev/null; then
+            echo "Secret verified against your authenticator."
+            break
+          fi
+          attempts=$((attempts + 1))
+          if [ "$attempts" -ge 2 ]; then
+            die "entered code does not match this secret (if the code just rolled over, re-run setup) — nothing stored"
+          fi
+          echo "Code does not match this secret — paste the secret again."
+          continue
+          ;;
+        *) break ;;
+      esac
+    else
+      break
+    fi
+  done
   ensure_state_dir
   local keyerr="$STATE_DIR/keychain-error.txt"
   if [ -n "$VPN_USER" ] && save_keychain_secret "$KEYCHAIN_TOTP_SVC" "$VPN_USER" "$SECRET" "$keyerr"; then
@@ -1344,10 +1630,25 @@ cmd_setup() {
   fi
   cmd_secret
   echo
-  echo "Enter your University of Auckland password."
-  echo "It is stored in your macOS Keychain (you'll get a system prompt to allow it)."
-  read -rs -p "> " PASS; echo
-  [ -z "$PASS" ] && die "no password entered; aborted."
+  # Interactive entries get a confirmation re-read: the password is
+  # entered silently exactly once otherwise, so a single typo is stored
+  # faithfully and every later connect fails auth. Scripted (non-tty)
+  # feeds skip the confirmation and keep the original one-read contract.
+  local pass_attempts=0 pass_confirm=""
+  while :; do
+    echo "Enter your University of Auckland password."
+    echo "It is stored in your macOS Keychain (you'll get a system prompt to allow it)."
+    read -rs -p "> " PASS; echo
+    [ -z "$PASS" ] && die "no password entered; aborted."
+    if [ ! -t 0 ]; then break; fi
+    read -rs -p "Re-enter password to confirm: " pass_confirm; echo
+    if [ "$PASS" = "$pass_confirm" ]; then break; fi
+    pass_attempts=$((pass_attempts + 1))
+    if [ "$pass_attempts" -ge 3 ]; then
+      die "passwords did not match after 3 attempts; aborted (nothing stored)."
+    fi
+    echo "Passwords do not match — try again."
+  done
   # Keychain errors go to our private state dir — this tool must not leave
   # files in /tmp (world-writable, wiped on reboot).
   ensure_state_dir
@@ -1410,12 +1711,13 @@ read_token_secret() {
 # tunnel comes up while everything reports Connecting... forever.
 # Textual %q comparison only — never execute/source the installed helper.
 helper_is_stale() {
-  local baked want_log want_pid want_lock want_vpnc
+  local baked want_log want_pid want_lock want_vpnc want_child
   baked="$(cat "$HELPER_BIN" 2>/dev/null)" || return 0
   want_log="$(printf 'LOG_FILE=%q' "$LOG_FILE")"
   want_pid="$(printf 'PID_FILE=%q' "$PID_FILE")"
   want_lock="$(printf 'OP_LOCK=%q' "$HELPER_DIR/operation.lock")"
   want_vpnc="$(printf 'VPNC_SCRIPT=%q' "$STAGED_VPNC_SCRIPT")"
+  want_child="$(printf 'CHILD_PID_FILE=%q' "$HELPER_DIR/openconnect-child.pid")"
   case "$baked" in
     *"$want_log"*) : ;;
     *) return 0 ;;
@@ -1432,6 +1734,10 @@ helper_is_stale() {
     *"$want_vpnc"*) : ;;
     *) return 0 ;;
   esac
+  case "$baked" in
+    *"$want_child"*) : ;;
+    *) return 0 ;;
+  esac
   return 1
 }
 
@@ -1440,6 +1746,7 @@ helper_is_stale() {
 # caller to classify — shared by cmd_start and the monitor's heal path so
 # both drive the identical privileged surface.
 HELPER_START_ERR=""
+START_LAUNCH_PID=""
 try_helper_start_n() { # try_helper_start_n <password> <token>
   HELPER_START_ERR="$(printf '%s\n%s\n' "$1" "$2" | "$SUDO_BIN" -n "$HELPER_BIN" start 2>&1 >/dev/null)"
 }
@@ -1462,13 +1769,23 @@ cmd_start() {
   # TOTP secret: Keychain first, then the protected-file fallback.
   local token
   token="$(read_token_secret)"
-  [ -n "$token" ] || die "TOTP secret not found (Keychain or $SECRET_FILE). Run: auckland-vpn setup"
+  if [ -z "$token" ]; then
+    if keychain_entry_exists "$KEYCHAIN_TOTP_SVC"; then
+      die "TOTP secret exists in Keychain but cannot be read in this session (Keychain locked or headless SSH) — run 'auckland-vpn start' from a local GUI Terminal, or copy it locally to $SECRET_FILE (mode 600); see 'auckland-vpn doctor'"
+    fi
+    die "TOTP secret not found (Keychain or $SECRET_FILE). Run: auckland-vpn setup"
+  fi
   # Password: Keychain first, then the protected-file fallback.
   PASS="$(stored_vpn_password)"
   if [ -z "$PASS" ] && [ -s "$PASSWORD_FILE" ]; then
     PASS="$(cat "$PASSWORD_FILE")"
   fi
-  [ -z "$PASS" ] && die "VPN password not found (Keychain or $PASSWORD_FILE). Run: auckland-vpn setup"
+  if [ -z "$PASS" ]; then
+    if keychain_entry_exists "$KEYCHAIN_SVC"; then
+      die "VPN password exists in Keychain but cannot be read in this session (Keychain locked or headless SSH) — run 'auckland-vpn start' from a local GUI Terminal, or copy it locally to $PASSWORD_FILE (mode 600); see 'auckland-vpn doctor'"
+    fi
+    die "VPN password not found (Keychain or $PASSWORD_FILE). Run: auckland-vpn setup"
+  fi
   # The helper frames credentials as TWO newline-terminated stdin records
   # (password, then TOTP secret); a raw newline inside the password would
   # corrupt that framing. Reject it here, before anything is piped. \r and
@@ -1507,6 +1824,7 @@ cmd_start() {
   while [ "$started" -eq 0 ]; do
     if try_helper_start_n "$PASS" "$token"; then
       started=1
+      START_LAUNCH_PID="$(running_vpn_pid || true)"
       continue
     fi
     # Another helper operation (start/stop) may legitimately hold the
@@ -1542,6 +1860,7 @@ cmd_start() {
       report_start_failure   # exits
     fi
     started=1   # plain-sudo path succeeded (its failure exits above)
+    START_LAUNCH_PID="$(running_vpn_pid || true)"
   done
 
   # Launch succeeded; now confirm the tunnel actually came up before any
@@ -2401,21 +2720,25 @@ cmd_doctor() {
     fixes=$((fixes + 1))
   fi
 
-  if [ -n "$VPN_USER" ] \
-      && security find-generic-password -a "$VPN_USER" -s "$KEYCHAIN_TOTP_SVC" >/dev/null 2>&1; then
+  if [ -n "$VPN_USER" ] && keychain_secret_readable "$KEYCHAIN_TOTP_SVC"; then
     echo "OK   TOTP secret in macOS Keychain (service $KEYCHAIN_TOTP_SVC)"
   elif [ -s "$SECRET_FILE" ]; then
     echo "OK   TOTP secret file present at $SECRET_FILE"
+  elif [ -n "$VPN_USER" ] && keychain_entry_exists "$KEYCHAIN_TOTP_SVC"; then
+    echo "FIX  TOTP secret exists in macOS Keychain but cannot be read in this session (Keychain locked or headless SSH) — run 'auckland-vpn start' from a local GUI Terminal, or copy it locally to $SECRET_FILE (mode 600) with: security find-generic-password -a $VPN_USER -s $KEYCHAIN_TOTP_SVC -w > $SECRET_FILE"
+    fixes=$((fixes + 1))
   else
     echo "FIX  TOTP secret not found (Keychain or $SECRET_FILE) — run: auckland-vpn setup"
     fixes=$((fixes + 1))
   fi
 
-  if [ -n "$VPN_USER" ] \
-      && security find-generic-password -a "$VPN_USER" -s "$KEYCHAIN_SVC" >/dev/null 2>&1; then
+  if [ -n "$VPN_USER" ] && keychain_secret_readable "$KEYCHAIN_SVC"; then
     echo "OK   VPN password in macOS Keychain (service $KEYCHAIN_SVC)"
   elif [ -s "$PASSWORD_FILE" ]; then
     echo "OK   VPN password file present at $PASSWORD_FILE"
+  elif [ -n "$VPN_USER" ] && keychain_entry_exists "$KEYCHAIN_SVC"; then
+    echo "FIX  VPN password exists in macOS Keychain but cannot be read in this session (Keychain locked or headless SSH) — run 'auckland-vpn start' from a local GUI Terminal, or copy it locally to $PASSWORD_FILE (mode 600) with: security find-generic-password -a $VPN_USER -s $KEYCHAIN_SVC -w > $PASSWORD_FILE"
+    fixes=$((fixes + 1))
   else
     echo "FIX  VPN password not found (Keychain or $PASSWORD_FILE) — run: auckland-vpn setup"
     fixes=$((fixes + 1))
@@ -2639,6 +2962,8 @@ cmd_diagnose() {
     echo "AUTH:      token-specific failure — refresh the TOTP secret:  auckland-vpn setup"
   elif grep -q 'Invalid credentials; try again' <<<"$attempt"; then
     echo "AUTH:      \"Invalid credentials\" — password OR token rejected (the server cannot say which). Refresh BOTH together:  auckland-vpn setup"
+  elif [ "$(attempt_token_generations "$attempt")" -ge 3 ]; then
+    echo "AUTH:      repeated token challenges with no tunnel — password OR token rejected (the server cannot say which). Refresh BOTH together:  auckland-vpn setup"
   else
     echo "AUTH:      no authentication-failure markers in this attempt."
   fi

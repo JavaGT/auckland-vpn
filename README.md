@@ -143,10 +143,14 @@ the config file are also rejected.
    ```
 
    It will ask for:
-   - the **TOTP secret** you copied in step 2 (saved to a private file),
+   - the **TOTP secret** you copied in step 2 (base32-checked at entry;
+     interactively you can also verify it against a current authenticator
+     code before it is saved — this must be the FortiToken/VPN enrolment
+     secret, not a web-login authenticator seed),
    - your **University password** (saved to your macOS Keychain — you'll get a
-     system prompt to allow it; if Keychain can't prompt in your shell it falls
-     back to a protected file).
+     system prompt to allow it; entered twice interactively so a typo isn't
+     stored; if Keychain can't prompt in your shell it falls back to a
+     protected file).
 
    It also offers an *optional* one-liner that installs a restricted,
    root-owned helper so `auckland-vpn start` runs without typing your Mac
@@ -160,7 +164,7 @@ the config file are also rejected.
 auckland-vpn start      # connect (auto 2FA + auto-reconnect); verifies the
                         # tunnel really came up before saying so
 auckland-vpn status     # Connected as you (pid, tunnel IP) / Connecting... /
-                        # Not connected.
+                        # Failed: authentication loop / Not connected.
 auckland-vpn log        # last 50 log lines ('auckland-vpn log -f' follows)
 auckland-vpn stop       # disconnect
 auckland-vpn restart    # stop, wait out the old process, start again (a
@@ -342,6 +346,13 @@ the monitor is running and its last recorded state.
 - **Reconnect ≠ reauthentication:** Fortinet cookie reuse across drops is
   server-dependent — see the sleep/wake note above; plan on
   `auckland-vpn restart` doing a fresh login rather than resuming.
+- **Auth-loop bound:** if the gateway rejects the password/token,
+  OpenConnect re-challenges internally instead of exiting. `start` therefore
+  supervises the launch (20s connect deadline, abort after a few repeated
+  token challenges, rollback of the failed attempt), and `status` reports
+  `Failed: authentication loop` rather than `Connecting...` forever. Repeated
+  failed starts can still lock the account at the gateway — fix the
+  stored credentials (check with `doctor`/`diagnose`) instead of retrying.
 
 ## Testing
 

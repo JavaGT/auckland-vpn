@@ -40,6 +40,11 @@ final class SelfTest {
         )
         check(VPNStatus.parse("Connecting... (pid 30154)\n") == .connecting(pid: 30154), "status: connecting")
         check(
+            VPNStatus.parse("Failed: authentication loop (pid 30154, repeated token challenges, no tunnel) — run: auckland-vpn stop\n")
+                == .failedAuthentication(pid: 30154),
+            "status: failed authentication loop"
+        )
+        check(
             VPNStatus.parse("Connected as abc123 (pid 30154, IP 10.0.0.5).\n")
                 == .connected(user: "abc123", pid: 30154, ip: "10.0.0.5"),
             "status: connected with IP"

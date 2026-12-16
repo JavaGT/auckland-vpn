@@ -80,6 +80,28 @@ if [ "$OC_STUB_MODE" = "hang" ]; then
   sleep 2
   exit 0
 fi
+if [ "$OC_STUB_MODE" = "auth-loop" ]; then
+  # Simulate the Fortinet token re-challenge loop: endless token
+  # generations + logincheck POSTs, never a pidfile, until signalled.
+  IFS= read -r password || true
+  printf '%s\n' "$@" >"$recdir/stub.argv"
+  trap 'exit 0' TERM INT
+  : >"$recdir/stub.loopcount"
+  while :; do
+    echo 'Generating OATH TOTP token code'
+    echo 'POST https://connectvpn.auckland.ac.nz/remote/logincheck'
+    echo x >>"$recdir/stub.loopcount"
+    sleep 0.1
+  done
+fi
+if [ "$OC_STUB_MODE" = "foreground-hold" ]; then
+  # Stays in the foreground indefinitely without connecting or writing
+  # a pidfile (a helper killed mid-start orphans exactly this shape).
+  IFS= read -r password || true
+  printf '%s\n' "$@" >"$recdir/stub.argv"
+  trap 'exit 0' TERM INT
+  while :; do sleep 0.2; done
+fi
 if [ "${1:-}" = "--stub-daemon" ]; then
   if [ "$OC_STUB_MODE" = "ignore-term" ]; then
     trap '' TERM INT   # survive SIGTERM: exercises the no-SIGKILL stop timeout
@@ -1940,6 +1962,161 @@ STUB
   [ "$perms" = "755" ] || fail "expected mode 755 after update, got $perms"
 }
 
+# Regression (2026-12-16 incident): a rejected token makes openconnect
+# loop logincheck POSTs internally — one start issued 26,975 in ~3
+# minutes while the helper held its lock. The helper must abort after
+# a few token generations, kill its child, release the lock, and the
+# wrapper must roll back to a clean Not connected state.
+test_start_auth_loop_is_bounded_and_rolled_back() {
+  local box output status gens loops started
+  box="$(new_sandbox integration-auth-loop)"
+  make_openconnect_stub "$box/bin/openconnect" auth-loop
+  make_fake_sudo "$box/bin/sudo"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+  started=$SECONDS
+  output="$(cmd_start 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'auth-looping start reported success'
+  assert_contains "$output" 'repeated token challenges'
+  assert_contains "$output" 'Connection failed. Full log'
+  [ $((SECONDS - started)) -lt 25 ] || fail 'auth-loop start was not bounded in time'
+  gens="$(grep -ci 'Generating OATH TOTP token code' "$LOG_FILE" 2>/dev/null || true)"
+  case "$gens" in ''|*[!0-9]*) gens=0 ;; esac
+  [ "$gens" -lt 50 ] || fail "auth loop not bounded in log: $gens token generations"
+  loops="$(wc -l <"$box/bin/stub.loopcount" | tr -d ' ')"
+  [ "$loops" -lt 100 ] || fail "auth loop not bounded in stub: $loops iterations"
+  [ ! -e "$HELPER_DIR/operation.lock" ] || fail 'auth-loop start left the operation lock behind'
+  [ -z "$(ls "$HELPER_DIR" | grep '^token\.' || true)" ] || fail 'auth-loop start left a token temp file behind'
+  if pgrep -f "$box/bin/openconnect" >/dev/null 2>&1; then
+    fail 'looping stub still running after rollback'
+  fi
+  output="$(cmd_status 2>&1)"
+  assert_contains "$output" 'Not connected.'
+}
+
+# A helper killed mid-start (kill -9, crash) leaves a live foreground
+# launcher with an empty pidfile. Once the stale lock is removed by the
+# operator (the deliberate fail-closed recovery), helper stop must
+# reach that exact child via its verified child-pid record.
+test_helper_stop_kills_unrecorded_child_after_lock_removed() {
+  local box hpid child_pid out status tries=0
+  box="$(new_sandbox helper-orphan-child)"
+  make_openconnect_stub "$box/bin/openconnect" foreground-hold
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+  export SUDO_UID="$(id -u)" SUDO_GID="$(id -g)"
+
+  printf '%s\n%s\n' pass tok | "$HELPER_BIN" start >/dev/null 2>&1 &
+  hpid=$!
+  while [ ! -s "$HELPER_DIR/openconnect-child.pid" ] && [ "$tries" -lt 50 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  [ -s "$HELPER_DIR/openconnect-child.pid" ] || fail 'helper never recorded its foreground child pid'
+  child_pid="$(cut -d'|' -f1 "$HELPER_DIR/openconnect-child.pid")"
+  case "$child_pid" in ''|*[!0-9]*) fail "child record pid malformed: $child_pid" ;; esac
+  ps -p "$child_pid" >/dev/null 2>&1 || fail 'foreground child not running'
+  [ ! -s "$PID_FILE" ] || fail 'pidfile unexpectedly non-empty before connect'
+
+  kill -9 "$hpid" 2>/dev/null || true
+  wait "$hpid" 2>/dev/null || true
+  ps -p "$child_pid" >/dev/null 2>&1 || fail 'child did not survive helper kill (fixture broken)'
+
+  # Stale lock stays fail-closed (deliberate): stop refuses, marker intact.
+  out="$(env -i PATH=/usr/bin:/bin SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" "$HELPER_BIN" stop 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'stop reclaimed a dead-helper lock automatically'
+  assert_contains "$out" 'names dead pid'
+
+  # Operator recovery (documented), then stop via the child record.
+  rm -rf "$HELPER_DIR/operation.lock"
+  out="$(env -i PATH=/usr/bin:/bin SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" "$HELPER_BIN" stop 2>&1)"
+  status=$?
+  [ "$status" -eq 0 ] || fail "stop via child record failed: $out"
+  assert_contains "$out" 'Disconnected.'
+  tries=0
+  while ps -p "$child_pid" >/dev/null 2>&1 && [ "$tries" -lt 50 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  if ps -p "$child_pid" >/dev/null 2>&1; then
+    kill -9 "$child_pid" 2>/dev/null || true
+    fail 'foreground child still running after stop'
+  fi
+}
+
+# Doctor must distinguish "Keychain entry exists" from "readable in this
+# session": headless SSH retrieval fails (exit 36) while existence
+# succeeds, which previously reported OK here and then failed start
+# with a misleading "not found".
+test_doctor_keychain_unreadable_is_fix() {
+  local box out
+  box="$(new_sandbox doctor-keychain-unreadable)"
+  make_openconnect_stub "$box/bin/openconnect"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  rm -f "$SECRET_FILE" "$PASSWORD_FILE"
+  cat >"$box/bin/security" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *" -w "*) exit 36 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$box/bin/security"
+  export PATH="$box/bin:$PATH"
+  out="$(cmd_doctor 2>&1 || true)"
+  assert_contains "$out" 'TOTP secret exists in macOS Keychain but cannot be read in this session'
+  assert_contains "$out" 'VPN password exists in macOS Keychain but cannot be read in this session'
+}
+
+# Status/diagnose must name an auth loop instead of reporting
+# Connecting... forever while openconnect re-POSTs token challenges.
+test_status_and_diagnose_report_auth_loop() {
+  local box out daemon i
+  box="$(new_sandbox status-auth-loop)"
+  make_openconnect_stub "$box/bin/openconnect"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  {
+    printf '==== auckland-vpn start now ====\n'
+    for i in 1 2 3 4 5; do
+      printf 'Generating OATH TOTP token code\n'
+      printf 'POST https://connectvpn.auckland.ac.nz/remote/logincheck\n'
+    done
+  } >"$LOG_FILE"
+  "$box/bin/openconnect" --stub-daemon "$VPN_SERVER" >/dev/null 2>&1 &
+  daemon=$!
+  printf '%s\n' "$daemon" >"$PID_FILE"
+  out="$(cmd_status 2>&1)"
+  assert_contains "$out" 'Failed: authentication loop'
+  out="$(cmd_diagnose 2>&1)"
+  assert_contains "$out" 'repeated token challenges with no tunnel'
+  kill "$daemon" 2>/dev/null || true
+  wait "$daemon" 2>/dev/null || true
+}
+
+# A mistyped/non-base32 TOTP secret must be rejected at setup entry,
+# not stored faithfully and then rejected by the gateway on start.
+test_cmd_secret_rejects_non_base32() {
+  local box out status
+  box="$(new_sandbox secret-validation)"
+  source_cli "$box"
+  ensure_config_dir
+  VPN_USER="alice"
+  out="$(printf 'not!base32\n' | cmd_secret 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'non-base32 secret was accepted'
+  assert_contains "$out" 'does not look like base32'
+  out="$(printf 'abc123\n' | cmd_secret 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'short/non-base32 secret was accepted'
+  assert_contains "$out" 'does not look like base32'
+}
+
 test_totp_secret_prefers_keychain_with_file_fallback() {
   local box got
   box="$(new_sandbox totp-keychain)"
@@ -2023,6 +2200,11 @@ tests=(
   test_save_vpn_user_replaces_existing
   test_update_sets_mode_755
   test_totp_secret_prefers_keychain_with_file_fallback
+  test_start_auth_loop_is_bounded_and_rolled_back
+  test_helper_stop_kills_unrecorded_child_after_lock_removed
+  test_doctor_keychain_unreadable_is_fix
+  test_status_and_diagnose_report_auth_loop
+  test_cmd_secret_rejects_non_base32
 )
 
 # Usage: tests/run-tests.sh [substring ...]

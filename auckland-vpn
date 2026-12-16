@@ -676,6 +676,7 @@ TOKEN_FILE=""
 LOCK_HELD=""
 OC_PID=""
 OC_LSTART=""
+OC_FIFO_FILE=""
 
 # Remove our temp token file and our operation lock. Runs ONLY via the EXIT
 # trap: signals map to conventional exit codes (see traps below) whose EXIT
@@ -687,6 +688,7 @@ OC_LSTART=""
 cleanup() {
   kill_supervised_child || true
   if [ -n "$TOKEN_FILE" ]; then /bin/rm -f "$TOKEN_FILE"; fi
+  if [ -n "$OC_FIFO_FILE" ]; then /bin/rm -f "$OC_FIFO_FILE"; fi
   if [ -n "$LOCK_HELD" ] \
       && [ "$(/bin/cat "$OP_LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
     /bin/rm -f "$OP_LOCK/pid"
@@ -997,11 +999,14 @@ cmd_start() {
   # loops internally, re-POSTing indefinitely (2026-12-16: 26,975
   # logincheck POSTs in ~3 minutes, helper lock held throughout, stop
   # refused). So the launch runs in the background UNDER SUPERVISION: a
-  # bounded 20s connect deadline, an early abort after a few repeated
-  # token challenges, and the child pid recorded immediately — the
-  # pidfile is empty until connect succeeds, which is exactly when a
-  # stop record is least needed.
+  # bounded 20s connect deadline, a hard cap of two token attempts
+  # enforced by the output reader below, and the child pid recorded
+  # immediately — the pidfile is empty until connect succeeds, which
+  # is exactly when a stop record is least needed.
   umask 022
+  OC_FIFO_FILE="$TOKEN_DIR/openconnect-output.fifo"
+  /bin/rm -f "$OC_FIFO_FILE"
+  /usr/bin/mkfifo "$OC_FIFO_FILE" || die "cannot create the openconnect output fifo"
   printf '%s\n' "$pass" | /usr/bin/env -i \
       PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root LANG=C \
       "$OC" \
@@ -1015,7 +1020,7 @@ cmd_start() {
       --background \
       --pid-file="$PID_FILE" \
       --script="$VPNC_SCRIPT" \
-      "$SERVER" >&3 2>&1 &
+      "$SERVER" >"$OC_FIFO_FILE" 2>&1 &
   OC_PID=$!
   OC_LSTART="$(/bin/ps -p "$OC_PID" -o lstart= 2>/dev/null || true)"
   umask 077
@@ -1023,6 +1028,37 @@ cmd_start() {
     printf '%s|%s\n' "$OC_PID" "$OC_LSTART" >"$CHILD_PID_FILE" || true
   fi
   umask 022
+
+  # Output reader: forwards every openconnect line to the log (fd 3)
+  # and counts token generations incrementally, killing the launcher
+  # on the THIRD generation line — at most two token POSTs reach the
+  # gateway. Polling the log file cannot bound this tightly: once the
+  # server starts closing connections the re-challenge loop runs at
+  # ~130 generations/sec, overshooting a 0.5s poll by hundreds of
+  # attempts. Counting after the pidfile exists is disabled, so a
+  # later legitimate re-authentication is never cut off; the reader
+  # exits on fifo EOF (launcher/daemon exit) and otherwise keeps
+  # forwarding daemon output for the life of the tunnel. Traps are
+  # cleared first: this subshell must never run the parent's EXIT
+  # cleanup (it would release the helper's lock/token early).
+  (
+    trap - EXIT HUP INT TERM
+    oc_gens=0
+    oc_line=""
+    while IFS= read -r oc_line || [ -n "$oc_line" ]; do
+      printf '%s\n' "$oc_line" >&3
+      case "$oc_line" in
+        *"Generating OATH TOTP token code"*)
+          if [ ! -s "$PID_FILE" ]; then
+            oc_gens=$((oc_gens + 1))
+            if [ "$oc_gens" -ge 3 ]; then
+              kill -TERM "$OC_PID" 2>/dev/null || true
+            fi
+          fi
+          ;;
+      esac
+    done <"$OC_FIFO_FILE"
+  ) &
 
   local waited=0 oc_status="" oc_state=""
   while [ "$waited" -lt 40 ]; do
@@ -1045,6 +1081,15 @@ cmd_start() {
     waited=$((waited + 1))
   done
   if [ ! -s "$PID_FILE" ]; then
+    # The output reader kills the launcher on the third generation, so
+    # the common auth-rejection exit arrives here as a dead child with
+    # no pidfile — name it for what it is instead of a generic exit.
+    now_gens="$(/usr/bin/grep -ci 'Generating OATH TOTP token code' "$LOG_FILE" 2>/dev/null || true)"
+    case "$now_gens" in ''|*[!0-9]*) now_gens="$initial_gens" ;; esac
+    if [ $((now_gens - initial_gens)) -ge 3 ]; then
+      kill_supervised_child || true
+      die "authentication rejected: repeated token challenges with no tunnel; stopped the looping openconnect — check the VPN password/TOTP secret (auckland-vpn diagnose)"
+    fi
     if [ -z "$OC_PID" ]; then
       die "openconnect exited without connecting (exit ${oc_status:-unknown}); see $LOG_FILE"
     fi

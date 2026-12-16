@@ -1984,9 +1984,12 @@ test_start_auth_loop_is_bounded_and_rolled_back() {
   [ $((SECONDS - started)) -lt 25 ] || fail 'auth-loop start was not bounded in time'
   gens="$(grep -ci 'Generating OATH TOTP token code' "$LOG_FILE" 2>/dev/null || true)"
   case "$gens" in ''|*[!0-9]*) gens=0 ;; esac
-  [ "$gens" -lt 50 ] || fail "auth loop not bounded in log: $gens token generations"
+  # Hard bound: the helper output reader kills the launcher on the
+  # third token generation, so only a handful of generations can ever
+  # be logged (polling alone overshot into the hundreds at loop speed).
+  [ "$gens" -lt 20 ] || fail "auth loop not bounded in log: $gens token generations"
   loops="$(wc -l <"$box/bin/stub.loopcount" | tr -d ' ')"
-  [ "$loops" -lt 100 ] || fail "auth loop not bounded in stub: $loops iterations"
+  [ "$loops" -lt 20 ] || fail "auth loop not bounded in stub: $loops iterations"
   [ ! -e "$HELPER_DIR/operation.lock" ] || fail 'auth-loop start left the operation lock behind'
   [ -z "$(ls "$HELPER_DIR" | grep '^token\.' || true)" ] || fail 'auth-loop start left a token temp file behind'
   if pgrep -f "$box/bin/openconnect" >/dev/null 2>&1; then

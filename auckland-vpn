@@ -346,7 +346,18 @@ path_hygiene_sip_exempt() {
 # by connected-markers from a PREVIOUS successful attempt still sitting in
 # the append-only log above this run's banner.
 attempt_log() {
-  awk '/^==== auckland-vpn start/{buf=""; seen=1} seen {buf = buf $0 "\n"} END{printf "%s", buf}' "$LOG_FILE" 2>/dev/null
+  # O(n) single pass: the old `buf = buf $0 "\n"` concatenation was O(n^2)
+  # over the selected attempt, so one 131k-line auth-loop attempt made every
+  # status/verify poll take ~40s (and start ~90s). Store lines by number and
+  # print from the LAST banner onward once at END.
+  awk '
+    /^==== auckland-vpn start/ { last = NR }
+    { lines[NR] = $0 }
+    END {
+      if (!last) exit
+      for (i = last; i <= NR; i++) printf "%s\n", lines[i]
+    }
+  ' "$LOG_FILE" 2>/dev/null
 }
 
 # Strong connected evidence in an attempt's log. OpenConnect 9 (FortiNet)
@@ -662,7 +673,7 @@ generate_helper() {
   printf 'CALLER_UID=%q\n' "$(/usr/bin/id -u)"
   printf 'CALLER_GID=%q\n' "$(/usr/bin/id -g)"
   printf 'OC_HAS_PID_FILE=%q\n' "$pid_support"
-  printf 'HELPER_GENERATION=%q\n' "3"
+  printf 'HELPER_GENERATION=%q\n' "4"
   cat <<'BODY'
 set -euo pipefail
 
@@ -747,6 +758,30 @@ kill_supervised_child() {
   esac
   wait "$pid" 2>/dev/null || true
   OC_PID=""
+  return 0
+}
+
+# Hard-stop an auth-looping launcher immediately. Same identity pinning as
+# kill_supervised_child, but SIGKILL with NO TERM grace: the child is our
+# still-unreaped direct child (PID_FILE is empty => not daemonised), so its
+# PID cannot be recycled. OpenConnect's SIGTERM handler only sets a cancel
+# flag; the Fortinet auth loop ignores the resulting ret=-EINTR and keeps
+# generating tokens/re-posting, so TERM made the loop spin locally at
+# thousands of generations/sec until the helper's 4s escalation.
+kill_auth_loop_child() {
+  local pid="$OC_PID" ppid lstart cmdline
+  [ -n "$pid" ] || return 0
+  ppid="$(/bin/ps -p "$pid" -o ppid= 2>/dev/null || true)"
+  ppid="${ppid//[[:space:]]/}"
+  [ "$ppid" = "$$" ] || return 0
+  lstart="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null || true)"
+  { [ -n "$OC_LSTART" ] && [ "$lstart" = "$OC_LSTART" ]; } || return 0
+  cmdline="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$cmdline" in
+    *openconnect*"$SERVER"*) ;;
+    *) return 0 ;;
+  esac
+  kill -KILL "$pid" 2>/dev/null || true
   return 0
 }
 
@@ -1047,15 +1082,18 @@ cmd_start() {
   umask 022
 
   # Output reader: forwards every openconnect line to the log (fd 3)
-  # and counts token generations incrementally, killing the launcher
-  # on the THIRD generation line — at most two token POSTs reach the
-  # gateway. Polling the log file cannot bound this tightly: once the
-  # server starts closing connections the re-challenge loop runs at
-  # ~130 generations/sec, overshooting a 0.5s poll by hundreds of
-  # attempts. Counting after the pidfile exists is disabled, so a
-  # later legitimate re-authentication is never cut off; the reader
-  # exits on fifo EOF (launcher/daemon exit) and otherwise keeps
-  # forwarding daemon output for the life of the tunnel. Traps are
+  # and counts token generations incrementally, immediately SIGKILLing
+  # the verified direct launcher on the THIRD generation line — at most
+  # two token POSTs reach the gateway. Polling the log file cannot bound
+  # this tightly: once the server starts closing connections the
+  # re-challenge loop runs at ~130 generations/sec, overshooting a 0.5s
+  # poll by hundreds of attempts. SIGKILL (not TERM) is deliberate: the
+  # Fortinet loop ignores the cancelled-request error and spins on a
+  # TERM-set cancel flag, which produced ~21,890 local generations and a
+  # 131k-line log in one field run. Counting after the pidfile exists is
+  # disabled, so a later legitimate re-authentication is never cut off;
+  # the reader exits on fifo EOF (launcher/daemon exit) and otherwise
+  # keeps forwarding daemon output for the life of the tunnel. Traps are
   # cleared first: this subshell must never run the parent's EXIT
   # cleanup (it would release the helper's lock/token early).
   #
@@ -1076,8 +1114,8 @@ cmd_start() {
         *"Generating OATH TOTP token code"*)
           if [ ! -s "$PID_FILE" ]; then
             oc_gens=$((oc_gens + 1))
-            if [ "$oc_gens" -ge 3 ]; then
-              kill -TERM "$OC_PID" 2>/dev/null || true
+            if [ "$oc_gens" -eq 3 ]; then
+              kill_auth_loop_child
             fi
           fi
           ;;
@@ -1825,7 +1863,7 @@ helper_is_stale() {
   want_lock="$(printf 'OP_LOCK=%q' "$HELPER_DIR/operation.lock")"
   want_vpnc="$(printf 'VPNC_SCRIPT=%q' "$STAGED_VPNC_SCRIPT")"
   want_child="$(printf 'CHILD_PID_FILE=%q' "$HELPER_DIR/openconnect-child.pid")"
-  want_gen="$(printf 'HELPER_GENERATION=%q' "3")"
+  want_gen="$(printf 'HELPER_GENERATION=%q' "4")"
   case "$baked" in
     *"$want_log"*) : ;;
     *) return 0 ;;

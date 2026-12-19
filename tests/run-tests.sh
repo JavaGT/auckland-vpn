@@ -129,7 +129,14 @@ if [ "$OC_STUB_MODE" = "auth-fail" ]; then
   exit 1
 fi
 server="${*: -1}"
-"$0" --stub-daemon "$server" >/dev/null 2>&1 &
+if [ "$OC_STUB_MODE" = "hold-output" ]; then
+  # Real openconnect's background daemon keeps the inherited output FIFO
+  # open for the tunnel's lifetime; do the same so the helper output reader
+  # remains alive after the launcher exits.
+  "$0" --stub-daemon "$server" &
+else
+  "$0" --stub-daemon "$server" >/dev/null 2>&1 &
+fi
 daemon_pid=$!
 for arg in "$@"; do
   case "$arg" in
@@ -552,6 +559,38 @@ test_pidfile_unlinked_by_openconnect_recovers() {
   after="$(cat "$target")"
   [ "$before" = "$after" ] || fail 'helper start wrote through a symlinked pidfile'
   rm -f "$PID_FILE"
+}
+
+# Real openconnect background daemon keeps its output FIFO open for the
+# tunnel's lifetime, so the helper's output-reader subshell runs alongside
+# it. That reader must not inherit the helper's stdout/stderr: the wrapper
+# captures 'helper start' through a command substitution that only returns
+# once every writer to the pipe closes, and an inherited pipe stalled
+# 'auckland-vpn start' until the tunnel exited (9+ minutes in the field).
+test_helper_start_returns_while_output_reader_lives() {
+  local box out status daemon_pid
+  box="$(new_sandbox helper-output-reader-pipe)"
+  make_openconnect_stub "$box/bin/openconnect" hold-output
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+
+  # Run the exact helper invocation under a command substitution with an
+  # alarm so a regression fails loudly instead of hanging the suite.
+  out="$(perl -e 'alarm 15; exec @ARGV' /bin/bash -c '
+    printf "%s\n%s\n" pass tok | /usr/bin/env -i PATH=/usr/bin:/bin \
+      SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" "$1" start
+  ' _ "$HELPER_BIN" 2>&1)"
+  status=$?
+  [ "$status" -eq 0 ] || fail "helper start blocked while output reader lived (rc $status): $out"
+  assert_contains "$out" 'VPN started'
+  daemon_pid="$(cat "$PID_FILE")"
+  ps -p "$daemon_pid" >/dev/null 2>&1 || fail 'stub daemon did not survive helper start'
+
+  env -i PATH=/usr/bin:/bin SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" \
+    "$HELPER_BIN" stop >/dev/null 2>&1 || true
+  kill "$daemon_pid" 2>/dev/null || true
+  wait "$daemon_pid" 2>/dev/null || true
 }
 
 # The helper consumes TWO stdin records (password, then TOTP secret) read by
@@ -2293,6 +2332,7 @@ tests=(
   test_start_success_with_stub_openconnect
   test_start_auth_failure_with_stub_openconnect
   test_pidfile_unlinked_by_openconnect_recovers
+  test_helper_start_returns_while_output_reader_lives
   test_helper_two_record_stdin_and_token_file
   test_concurrent_start_refused_by_lock
   test_sigterm_mid_operation_exits_cleanly

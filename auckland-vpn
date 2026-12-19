@@ -1058,6 +1058,14 @@ cmd_start() {
   # forwarding daemon output for the life of the tunnel. Traps are
   # cleared first: this subshell must never run the parent's EXIT
   # cleanup (it would release the helper's lock/token early).
+  #
+  # Detach its stdout/stderr from the helper's inherited descriptors:
+  # sudo/wrapper captures helper stdout via a command-substitution pipe
+  # and waits for EVERY writer to close. A real background openconnect
+  # keeps the FIFO open for the tunnel's lifetime, so an orphaned reader
+  # inheriting that stdio pipe would block 'auckland-vpn start' until the
+  # tunnel exits (9+ minutes in the field). All reader output already goes
+  # to the log through fd 3; /dev/null is only for stray diagnostics.
   (
     trap - EXIT HUP INT TERM
     oc_gens=0
@@ -1075,7 +1083,7 @@ cmd_start() {
           ;;
       esac
     done <"$OC_FIFO_FILE"
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
 
   local waited=0 oc_status="" oc_state=""
   while [ "$waited" -lt 40 ]; do

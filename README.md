@@ -215,11 +215,14 @@ inspect it, but pinning is not used.
   script looks up your password and TOTP secret in the Keychain (falling back
   to the mode-600 files if needed) and hands both to the
   privileged helper over its standard input — root-side code never opens
-  a user-owned path. The pidfile stays at
+  a user-owned path. The pidfile lives at
   `/private/etc/auckland-vpn/vpn.pid`, owned by root, mode 644. It is
-  pre-created by `setup-sudo` and kept across stops: between runs it may
-  be empty or hold a stopped attempt's PID — readers treat both as
-  "nothing running", and each start truncates it before launching.
+  pre-created by `setup-sudo`, and the helper safely recreates it on start
+  because openconnect unlinks `--pid-file` on every normal exit (including
+  stop and rejected-cookie failures). Between runs it may be missing, empty,
+  or hold a stopped attempt's PID — readers treat all of these as "nothing
+  running", `stop` reports nothing to stop, and each start truncates it
+  before launching.
 - **Password limitation:** a stored password must not contain a raw
   newline character. `start` hands the password and the TOTP secret to
   the privileged helper as two newline-framed records, so a newline
@@ -242,7 +245,7 @@ inspect it, but pinning is not used.
   /private/etc/auckland-vpn/operation.lock`) before retrying. The helper
   never reclaims it automatically because competing cleanup can allow two
   operations to run. `auckland-vpn setup-sudo` does **not** clear this lock
-  (it reinstalls the helper and truncates the pidfile), so don't use it for
+  (it reinstalls the helper and recreates the pidfile), so don't use it for
   lock recovery. A merely *in-progress* helper operation is different:
   `start`/`stop` wait briefly for it to finish before giving up.
 - **Run the wrapper as your normal user, not with sudo.** `start`, `stop`

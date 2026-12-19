@@ -129,7 +129,14 @@ if [ "$OC_STUB_MODE" = "auth-fail" ]; then
   exit 1
 fi
 server="${*: -1}"
-"$0" --stub-daemon "$server" >/dev/null 2>&1 &
+if [ "$OC_STUB_MODE" = "hold-output" ]; then
+  # Real openconnect's background daemon keeps the inherited output FIFO
+  # open for the tunnel's lifetime; do the same so the helper output reader
+  # remains alive after the launcher exits.
+  "$0" --stub-daemon "$server" &
+else
+  "$0" --stub-daemon "$server" >/dev/null 2>&1 &
+fi
 daemon_pid=$!
 for arg in "$@"; do
   case "$arg" in
@@ -475,9 +482,9 @@ test_start_success_with_stub_openconnect() {
   pid="$(cat "$PID_FILE")"
   stop_output="$(cmd_stop 2>&1)" || fail "stop unexpectedly failed: $stop_output"
   assert_contains "$stop_output" 'Disconnected.'
-  # The pidfile is persistent infrastructure: stop KEEPS it (root-owned 644
-  # in production) holding the now-dead PID; readers tolerate stale records
-  # and the next start truncates it.
+  # This stub leaves the pidfile in place on exit (real openconnect unlinks
+  # it; test_pidfile_unlinked_by_openconnect_recovers covers that). The
+  # helper itself must keep the root-owned 644 file untouched.
   [ -s "$PID_FILE" ] || fail 'stop must keep the non-empty pidfile in place'
   [ "$(stat -f '%Lp' "$PID_FILE")" = '644' ] || fail 'stop changed the pidfile mode'
   # ...and an explicit user stop clears the monitor's wanted-up intent.
@@ -498,6 +505,92 @@ test_start_auth_failure_with_stub_openconnect() {
   [ "$status" -ne 0 ] || fail 'authentication failure reported success'
   assert_contains "$output" 'Invalid password; authentication failed'
   assert_contains "$output" 'Connection failed. Full log'
+}
+
+# Real openconnect UNLINKS --pid-file on every normal exit (stop, reconnect
+# timeout, rejected cookie). Treating a missing pidfile as a broken install
+# made the next start fail with 'no pidfile ... setup-sudo pre-creates it'
+# and blocked the monitor's stop-before-heal, even though nothing was wrong.
+# Start must safely recreate it in the trusted HELPER_DIR; stop must treat it
+# as 'nothing recorded'; a symlink at the path is still refused.
+test_pidfile_unlinked_by_openconnect_recovers() {
+  local box output status daemon_pid target before after
+  box="$(new_sandbox pidfile-unlinked)"
+  make_openconnect_stub "$box/bin/openconnect"
+  make_fake_sudo "$box/bin/sudo"
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+
+  # Simulate openconnect having exited and unlinked the pidfile.
+  rm -f "$PID_FILE"
+  output="$(cmd_start 2>&1)" || fail "start failed after openconnect unlinked the pidfile: $output"
+  assert_contains "$output" 'Tunnel IP: 10.20.30.40'
+  [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ] || fail 'start did not recreate the pidfile'
+  [ "$(stat -f '%Lp' "$PID_FILE")" = '644' ] || fail 'recreated pidfile is not mode 644'
+  daemon_pid="$(cat "$PID_FILE")"
+  ps -p "$daemon_pid" >/dev/null 2>&1 || fail 'start did not record a live daemon pid'
+
+  output="$(cmd_stop 2>&1)" || fail "stop failed: $output"
+  assert_contains "$output" 'Disconnected.'
+
+  # After the tunnel exits without a pidfile record, helper stop is a clean
+  # no-op (so monitor heal can proceed to start), not a pidfile error.
+  rm -f "$PID_FILE"
+  output="$(env -i PATH=/usr/bin:/bin SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" \
+    "$HELPER_BIN" stop 2>&1)"
+  status=$?
+  [ "$status" -eq 0 ] || fail "helper stop failed with a missing pidfile: $output"
+  assert_contains "$output" 'pidfile is missing'
+  assert_not_contains "$output" 'setup-sudo pre-creates it'
+
+  # Safety regression: a symlink at the pidfile path is still refused and
+  # its target is never modified by root.
+  target="$box/pidfile-target"
+  printf 'keep-me\n' >"$target"
+  before="$(cat "$target")"
+  ln -s "$target" "$PID_FILE"
+  output="$(printf '%s\n%s\n' pass tok \
+    | env -i PATH=/usr/bin:/bin SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" \
+        "$HELPER_BIN" start 2>&1)"
+  status=$?
+  [ "$status" -ne 0 ] || fail 'helper start accepted a symlinked pidfile'
+  assert_contains "$output" 'not a regular root-owned file'
+  after="$(cat "$target")"
+  [ "$before" = "$after" ] || fail 'helper start wrote through a symlinked pidfile'
+  rm -f "$PID_FILE"
+}
+
+# Real openconnect background daemon keeps its output FIFO open for the
+# tunnel's lifetime, so the helper's output-reader subshell runs alongside
+# it. That reader must not inherit the helper's stdout/stderr: the wrapper
+# captures 'helper start' through a command substitution that only returns
+# once every writer to the pipe closes, and an inherited pipe stalled
+# 'auckland-vpn start' until the tunnel exited (9+ minutes in the field).
+test_helper_start_returns_while_output_reader_lives() {
+  local box out status daemon_pid
+  box="$(new_sandbox helper-output-reader-pipe)"
+  make_openconnect_stub "$box/bin/openconnect" hold-output
+  source_cli "$box"
+  configure_generated_helper "$box"
+  export PATH="$box/bin:$PATH"
+
+  # Run the exact helper invocation under a command substitution with an
+  # alarm so a regression fails loudly instead of hanging the suite.
+  out="$(perl -e 'alarm 15; exec @ARGV' /bin/bash -c '
+    printf "%s\n%s\n" pass tok | /usr/bin/env -i PATH=/usr/bin:/bin \
+      SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" "$1" start
+  ' _ "$HELPER_BIN" 2>&1)"
+  status=$?
+  [ "$status" -eq 0 ] || fail "helper start blocked while output reader lived (rc $status): $out"
+  assert_contains "$out" 'VPN started'
+  daemon_pid="$(cat "$PID_FILE")"
+  ps -p "$daemon_pid" >/dev/null 2>&1 || fail 'stub daemon did not survive helper start'
+
+  env -i PATH=/usr/bin:/bin SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" \
+    "$HELPER_BIN" stop >/dev/null 2>&1 || true
+  kill "$daemon_pid" 2>/dev/null || true
+  wait "$daemon_pid" 2>/dev/null || true
 }
 
 # The helper consumes TWO stdin records (password, then TOTP secret) read by
@@ -2238,6 +2331,8 @@ tests=(
   test_helper_bakes_pid_support_despite_help_exit_1
   test_start_success_with_stub_openconnect
   test_start_auth_failure_with_stub_openconnect
+  test_pidfile_unlinked_by_openconnect_recovers
+  test_helper_start_returns_while_output_reader_lives
   test_helper_two_record_stdin_and_token_file
   test_concurrent_start_refused_by_lock
   test_sigterm_mid_operation_exits_cleanly

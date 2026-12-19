@@ -146,7 +146,9 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/auckland-vpn"
 #     (CALLER_UID:CALLER_GID) mode 600. The helper only ever APPENDS via a
 #     validated descriptor — root never chowns/recreates the log at runtime.
 #   * PID_FILE stays root-owned mode 644 (the PID is not secret; the
-#     unprivileged wrapper only ever READS it).
+#     unprivileged wrapper only ever READS it). Openconnect UNLINKS it on
+#     every normal exit (including stop and rejected-cookie failures), so
+#     the helper recreates it safely on the next start.
 # The generated helper bakes these in at setup-sudo time — after changing
 # paths, upgrading this tool, or upgrading openconnect via Homebrew (the
 # staged vpnc-script copy is refreshed then too), re-run 'auckland-vpn
@@ -637,8 +639,9 @@ generate_helper() {
   printf '%s\n' '# owned directories installed by setup-sudo): the log is pre-created'
   printf '%s\n' '# owned by CALLER_UID:CALLER_GID mode 600 and appended via fd 3 — never'
   printf '%s\n' '# chowned/recreated at runtime; the pidfile is PRE-CREATED root-owned'
-  printf '%s\n' '# 644 by setup-sudo and KEPT across stops (openconnect truncates an'
-  printf '%s\n' '# existing --pid-file; readers tolerate it empty/stale); a root-owned'
+  printf '%s\n' '# 644 by setup-sudo and RECREATED BY START if missing (openconnect 9'
+  printf '%s\n' '# UNLINKS --pid-file on every normal exit, including stop and failed'
+  printf '%s\n' '# connects; readers tolerate missing/empty/stale records); a root-owned'
   printf '%s\n' '# child-pid record beside it names the FOREGROUND launcher of an'
   printf '%s\n' '# in-flight start (pidfile is empty until connect succeeds), so stop'
   printf '%s\n' '# can still reach that exact process after a crashed helper; the TOTP token'
@@ -659,7 +662,7 @@ generate_helper() {
   printf 'CALLER_UID=%q\n' "$(/usr/bin/id -u)"
   printf 'CALLER_GID=%q\n' "$(/usr/bin/id -g)"
   printf 'OC_HAS_PID_FILE=%q\n' "$pid_support"
-  printf 'HELPER_GENERATION=%q\n' "2"
+  printf 'HELPER_GENERATION=%q\n' "3"
   cat <<'BODY'
 set -euo pipefail
 
@@ -878,17 +881,17 @@ check_trusted_parents() {
   check_one_trusted_path "/" || return 1
 }
 
-# Shared pidfile gate used by BOTH helper start and stop: it must exist, be
-# a regular non-symlink file, and be owned by root — or by the pinned
-# invoking user (CALLER_UID), which keeps this validator exercisable in
-# unprivileged sandboxes; production keeps the file root-owned inside the
-# root-owned HELPER_DIR, so no third party can plant one either way.
-# Anything else is refused loudly and never touched blindly by root.
+# Shared pidfile gate for an EXISTING pidfile: it must be a regular
+# non-symlink file and be owned by root — or by the pinned invoking user
+# (CALLER_UID), which keeps this validator exercisable in unprivileged
+# sandboxes; production keeps the file root-owned inside the root-owned
+# HELPER_DIR, so no third party can plant one either way. Anything else is
+# refused loudly and never touched blindly by root. A MISSING pidfile is
+# NOT an error here: openconnect unlinks --pid-file on every normal exit
+# (stop, reconnect timeout, rejected cookie), so it routinely disappears
+# between runs. Start recreates it; stop reports nothing recorded.
 validate_pid_file() {
   local owner
-  if [ ! -e "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
-    die "no pidfile at $PID_FILE (setup-sudo pre-creates it) — was the VPN started by the helper?"
-  fi
   if [ -L "$PID_FILE" ] || [ ! -f "$PID_FILE" ]; then
     die "$PID_FILE exists but is not a regular root-owned file; remove it manually as root, then retry."
   fi
@@ -898,12 +901,26 @@ validate_pid_file() {
   fi
 }
 
+# Create the pidfile if openconnect unlinked it on a previous exit, then
+# validate whatever is there. Creation only happens inside the root-owned
+# HELPER_DIR already trusted via path_is_trusted above; set -C (noclobber)
+# makes the absent-race fail closed instead of following a planted link,
+# and umask 022 yields the same root:wheel 644 shape setup-sudo installs.
+ensure_pid_file() {
+  if [ ! -e "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
+    ( umask 022; set -C; : >"$PID_FILE" ) \
+      || die "cannot create pidfile at $PID_FILE; re-run: auckland-vpn setup-sudo"
+  fi
+  validate_pid_file
+}
+
 cmd_start() {
   acquire_lock
 
   # Refuse to run anything as root unless the exact generated paths are intact.
   path_is_trusted "$OC"          || die "$OC is missing or not root-trusted; refusing to start."
   path_is_trusted "$VPNC_SCRIPT" || die "$VPNC_SCRIPT is missing or not root-trusted; refusing to start."
+  path_is_trusted "$TOKEN_DIR"   || die "$TOKEN_DIR is missing or not root-trusted; refusing to start."
   [ "$OC_HAS_PID_FILE" = "1" ] || die "$OC lacks --pid-file support; re-run: auckland-vpn setup-sudo"
 
   # The log was pre-created by setup-sudo inside the ROOT-owned LOG_DIR,
@@ -915,13 +932,12 @@ cmd_start() {
   fi
   exec 3>>"$LOG_FILE"
 
-  # The pidfile is PRE-CREATED root-owned mode 644 by setup-sudo and KEPT
-  # across stops: openconnect truncates an existing --pid-file, and the
-  # unprivileged wrapper only ever READS it (empty/stale records between
-  # runs are normal; readers fall back gracefully). Root never chowns or
-  # chmods it at runtime — the installer fixed owner and mode. A symlink or
-  # foreign-owned file is refused above, never touched.
-  validate_pid_file
+  # The pidfile is PRE-CREATED root-owned mode 644 by setup-sudo, but
+  # openconnect UNLINKS --pid-file on every normal exit (including stop and
+  # rejected-cookie failures), so a missing pidfile between runs is normal.
+  # Recreate it safely in the trusted HELPER_DIR, then validate: a symlink or
+  # foreign-owned file is still refused loudly, never touched.
+  ensure_pid_file
   # One tunnel at a time, enforced under the operation lock: if the recorded
   # PID is still our live openconnect, refuse instead of truncating its
   # record and launching a second client beside it. (The wrapper's own
@@ -1042,6 +1058,14 @@ cmd_start() {
   # forwarding daemon output for the life of the tunnel. Traps are
   # cleared first: this subshell must never run the parent's EXIT
   # cleanup (it would release the helper's lock/token early).
+  #
+  # Detach its stdout/stderr from the helper's inherited descriptors:
+  # sudo/wrapper captures helper stdout via a command-substitution pipe
+  # and waits for EVERY writer to close. A real background openconnect
+  # keeps the FIFO open for the tunnel's lifetime, so an orphaned reader
+  # inheriting that stdio pipe would block 'auckland-vpn start' until the
+  # tunnel exits (9+ minutes in the field). All reader output already goes
+  # to the log through fd 3; /dev/null is only for stray diagnostics.
   (
     trap - EXIT HUP INT TERM
     oc_gens=0
@@ -1059,7 +1083,7 @@ cmd_start() {
           ;;
       esac
     done <"$OC_FIFO_FILE"
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
 
   local waited=0 oc_status="" oc_state=""
   while [ "$waited" -lt 40 ]; do
@@ -1102,9 +1126,10 @@ cmd_start() {
   # launcher parent (bounded — it exits right after forking) and drop
   # supervision so EXIT cleanup can never signal anything but the child
   # it directly started. The daemon pid itself lives in $PID_FILE, whose
-  # owner/mode were fixed at install time (root:wheel 644); openconnect
-  # only truncates/writes that existing file — nothing to normalize here,
-  # and root never chowns/chmods it at runtime.
+  # owner/mode were fixed at install time (root:wheel 644) or by
+  # ensure_pid_file when openconnect had unlinked it; openconnect only
+  # truncates/writes that existing file — nothing to normalize here, and
+  # root never chowns/chmods it at runtime.
   local reap=0
   while [ "$reap" -lt 4 ]; do
     oc_state="$(/bin/ps -p "$OC_PID" -o stat= 2>/dev/null || true)"
@@ -1120,6 +1145,14 @@ cmd_start() {
 
 cmd_stop() {
   acquire_lock
+  # A missing pidfile means openconnect already exited and unlinked its
+  # --pid-file (or setup removed it): there is no recorded PID to kill, so
+  # report that honestly and exit 0 instead of blocking the next start or
+  # the monitor's heal path. A symlink/non-regular file is still refused.
+  if [ ! -e "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
+    echo "No VPN is recorded as running (pidfile is missing); nothing to stop."
+    return 0
+  fi
   validate_pid_file
   local pid lstart now waited=0 cmdline raw_pid child_pid
   raw_pid="$(/bin/cat "$PID_FILE" 2>/dev/null || true)"
@@ -1153,8 +1186,8 @@ cmd_stop() {
   if [ -z "$pid" ]; then
     case "$raw_pid" in
       '')
-        # The pidfile persists across stops; an empty record just means
-        # no VPN is running (e.g. after a failed start). Nothing to do.
+        # An empty record just means no VPN is running (e.g. after a
+        # failed start or a previous truncate). Nothing to do.
         echo "No VPN is recorded as running (pidfile is empty); nothing to stop."
         return 0
         ;;
@@ -1189,9 +1222,9 @@ cmd_stop() {
     /bin/sleep 0.5
     waited=$((waited + 1))
   done
-  # The pidfile is persistent infrastructure (root-owned 644): keep it with
-  # its now-dead PID. Readers tolerate stale records; the next start
-  # truncates it before launching a fresh daemon.
+  # openconnect normally unlinks the pidfile itself as it exits; leave
+  # whatever it left behind (readers tolerate missing/stale records and the
+  # next start recreates/truncates the file before launching a fresh daemon).
   echo "Disconnected."
 }
 
@@ -1792,7 +1825,7 @@ helper_is_stale() {
   want_lock="$(printf 'OP_LOCK=%q' "$HELPER_DIR/operation.lock")"
   want_vpnc="$(printf 'VPNC_SCRIPT=%q' "$STAGED_VPNC_SCRIPT")"
   want_child="$(printf 'CHILD_PID_FILE=%q' "$HELPER_DIR/openconnect-child.pid")"
-  want_gen="$(printf 'HELPER_GENERATION=%q' "2")"
+  want_gen="$(printf 'HELPER_GENERATION=%q' "3")"
   case "$baked" in
     *"$want_log"*) : ;;
     *) return 0 ;;

@@ -211,6 +211,15 @@ inspect it, but pinning is not used.
   `==== auckland-vpn start <date> ====`
   banner and `status`/`log` read only the latest attempt, so history is
   easy to compare even though the file keeps growing.
+- **Native connector:** `setup-sudo` compiles a small libopenconnect-linked
+  root executable (`/private/etc/auckland-vpn/openconnect-native`) from C
+  embedded in this script and installs it beside the helper. `start`/`stop`
+  drive that library directly instead of spawning the Homebrew `openconnect`
+  CLI: credentials come over stdin, the TOTP form callback caps token
+  submissions at two, cancellation uses the library command pipe, and status
+  markers are logged directly. Compiling needs the Xcode Command Line Tools
+  (`clang`) and OpenConnect's headers (`brew install openconnect`); re-run
+  `auckland-vpn setup-sudo` after upgrading this tool OR `openconnect`.
 - **The helper reads nothing from your home directory.** At start, this
   script looks up your password and TOTP secret in the Keychain (falling back
   to the mode-600 files if needed) and hands both to the
@@ -349,13 +358,16 @@ the monitor is running and its last recorded state.
 - **Reconnect ≠ reauthentication:** Fortinet cookie reuse across drops is
   server-dependent — see the sleep/wake note above; plan on
   `auckland-vpn restart` doing a fresh login rather than resuming.
-- **Auth-loop bound:** if the gateway rejects the password/token,
-  OpenConnect re-challenges internally instead of exiting. `start` therefore
-  supervises the launch (20s connect deadline, hard cap of two token attempts
-  enforced by the helper's output reader, rollback of the failed attempt), and
-  `status` reports `Failed: authentication loop` rather than `Connecting...`
-  forever. Repeated failed starts can still lock the account at the gateway —
-  fix the stored credentials (check with `doctor`/`diagnose`) instead of retrying.
+- **Auth-loop bound:** the native connector's auth-form callback allows at
+  most two TOTP submissions (initial password once) and aborts the library
+  immediately on repeated challenges, so the Fortinet re-challenge loop cannot
+  spin. The shell helper still keeps its 20s connect deadline and output-reader
+  SIGKILL backstop, and rollback cleans up a failed launch. `status` reports
+  `Failed: authentication loop` rather than `Connecting...` forever. Repeated
+  failed starts can still lock the account at the gateway — fix the stored
+  credentials (check with `doctor`/`diagnose`) instead of retrying. Do not
+  restart within the same 30-second TOTP window: the gateway rejects a reused
+  code.
 
 ## Testing
 
@@ -368,8 +380,12 @@ a stubbed `openconnect` — all in private sandboxes.
 Run it locally (no sudo needed):
 
 ```bash
-tests/run-tests.sh          # requires bash + shellcheck (brew install shellcheck)
+tests/run-tests.sh          # requires bash, shellcheck and OpenConnect headers/clang
 ```
+
+The staging/installer contract test compiles the embedded native connector, so
+Homebrew `openconnect` and the Xcode Command Line Tools must be present
+(`brew install shellcheck openconnect`). No VPN connection or root is used.
 
 Focused iteration: `tests/run-tests.sh <substring>...` runs only the tests
 whose names match (e.g. `tests/run-tests.sh monitor`).
@@ -384,7 +400,8 @@ automated and stays manual-only:
 - connecting to the live University VPN (credentials, DNS/routes).
 
 **Contributing:** keep changes green — run `tests/run-tests.sh` before sending
-a PR; it must pass on stock macOS with only Homebrew ShellCheck installed.
+a PR; it must pass on stock macOS with Homebrew ShellCheck + OpenConnect and
+the Command Line Tools installed.
 
 ## Uninstall
 

@@ -14,8 +14,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Ensure ShellCheck
-        run: command -v shellcheck >/dev/null || brew install shellcheck
+      - name: Ensure ShellCheck and OpenConnect (connector compile tests)
+        run: |
+          command -v shellcheck >/dev/null || brew install shellcheck
+          brew list openconnect >/dev/null 2>&1 || brew install openconnect
       - name: ShellCheck installer and packaging scripts
         run: shellcheck install.sh menubar/package.sh
       - name: Run test suite

@@ -82,10 +82,13 @@ if [ "$OC_STUB_MODE" = "hang" ]; then
 fi
 if [ "$OC_STUB_MODE" = "auth-loop" ]; then
   # Simulate the Fortinet token re-challenge loop: endless token
-  # generations + logincheck POSTs, never a pidfile, until signalled.
+  # generations + logincheck POSTs, never a pidfile. Ignore TERM like the
+  # real loop, whose cancellation only interrupts one request and then
+  # retries/regenerates forever — the helper must hard-stop the direct
+  # child (SIGKILL), not send a TERM it can ignore.
   IFS= read -r password || true
   printf '%s\n' "$@" >"$recdir/stub.argv"
-  trap 'exit 0' TERM INT
+  trap '' TERM INT
   : >"$recdir/stub.loopcount"
   while :; do
     echo 'Generating OATH TOTP token code'
